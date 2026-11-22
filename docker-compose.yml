@@ -1,0 +1,108 @@
+# Mini Distributed Cloud Object Store: 1 controller, 4 workers, 1+ clients.
+# No Kubernetes (spec §2, §9). Worker container names are fixed so that
+# `docker stop worker2` / `docker start worker2` work as in spec §7.
+
+x-worker: &worker
+  build: ./worker
+  restart: "no"            # a stopped worker stays stopped during the demo
+  depends_on:
+    controller:
+      condition: service_healthy
+  networks: [objstore]
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9000/health', timeout=2)"]
+    interval: 5s
+    timeout: 3s
+    retries: 5
+    start_period: 5s
+
+x-worker-env: &worker-env
+  CONTROLLER_URL: http://controller:8000
+  HEARTBEAT_INTERVAL: "3"
+
+services:
+  controller:
+    build: ./controller
+    container_name: controller
+    ports:
+      - "8000:8000"
+    environment:
+      CHUNK_SIZE: "1048576"
+      REPLICATION_FACTOR: "2"
+      WORKER_TIMEOUT: "10"
+      MAINTENANCE_TICK: "2"
+      SCRUB_INTERVAL: "60"
+      REPAIR_DELAY: "15"       # grace before copying a dead worker's chunks elsewhere
+    volumes:
+      - controller-data:/data
+    networks: [objstore]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  worker1:
+    <<: *worker
+    container_name: worker1
+    environment:
+      <<: *worker-env
+      WORKER_ID: worker1
+      WORKER_URL: http://worker1:9000
+    volumes:
+      - worker1-data:/data
+
+  worker2:
+    <<: *worker
+    container_name: worker2
+    environment:
+      <<: *worker-env
+      WORKER_ID: worker2
+      WORKER_URL: http://worker2:9000
+    volumes:
+      - worker2-data:/data
+
+  worker3:
+    <<: *worker
+    container_name: worker3
+    environment:
+      <<: *worker-env
+      WORKER_ID: worker3
+      WORKER_URL: http://worker3:9000
+    volumes:
+      - worker3-data:/data
+
+  worker4:
+    <<: *worker
+    container_name: worker4
+    environment:
+      <<: *worker-env
+      WORKER_ID: worker4
+      WORKER_URL: http://worker4:9000
+    volumes:
+      - worker4-data:/data
+
+  # No container_name, so `docker compose up -d --scale client=2` gives more clients.
+  client:
+    build: ./client
+    # Run as the host user so files downloaded into ./demo-data are not owned by root.
+    user: "${UID:-1000}:${GID:-1000}"
+    environment:
+      CONTROLLER_URL: http://controller:8000
+    volumes:
+      - ./demo-data:/work
+    depends_on:
+      controller:
+        condition: service_healthy
+    networks: [objstore]
+
+networks:
+  objstore:
+
+volumes:
+  controller-data:
+  worker1-data:
+  worker2-data:
+  worker3-data:
+  worker4-data:

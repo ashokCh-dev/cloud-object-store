@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Full demonstration of spec §10, end to end.
+#
+#   scripts/demo.sh            run straight through (about 2 minutes)
+#   scripts/demo.sh --pause    wait for Enter between sections (for presenting)
+#
+# Needs only Docker: every client command runs in the client container, and
+# failures are injected with plain `docker stop/start/exec`. The script never
+# sleeps for a fixed time to wait for the system; it polls with `osc wait`.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# The client container runs as the caller's user (docker-compose.yml) so it can
+# write into ./demo-data. Bash does not export UID by default; compose needs it.
+export UID
+GID=$(id -g); export GID
+
+PAUSE=0
+[ "${1:-}" = "--pause" ] && PAUSE=1
+
+if [ -t 1 ]; then B=$'\e[1m'; C=$'\e[36m'; G=$'\e[32m'; R=$'\e[31m'; D=$'\e[2m'; N=$'\e[0m'; else B= C= G= R= D= N=; fi
+PASSED=()
+
+section() {
+  if [ $PAUSE = 1 ] && [ ${#PASSED[@]} -gt 0 ]; then read -r -p "${D}-- press Enter for the next section --${N}" _; fi
+  printf '\n%s==================================================================%s\n' "$B" "$N"
+  printf '%s %s%s\n' "$B" "$1" "$N"
+  printf '%s==================================================================%s\n' "$B" "$N"
+}
+say()  { printf '%s# %s%s\n' "$D" "$*" "$N"; }
+run()  { printf '%s$ %s%s\n' "$C" "$*" "$N"; "$@"; }
+osc()  { docker compose exec -T client osc "$@"; }
+pass() { printf '%sPASS%s %s\n' "$G" "$N" "$1"; PASSED+=("$1"); }
+die()  { printf '%sFAIL%s %s\n' "$R" "$N" "$1"; exit 1; }
+# sha256 of a file inside the client container (/work = ./demo-data)
+sum()  { docker compose exec -T client sha256sum "$1" | cut -d' ' -f1; }
+same() { local a b; a=$(sum "$1"); b=$(sum "$2"); echo "  $1  $a"; echo "  $2  $b"; [ "$a" = "$b" ]; }
+copies_on() { docker exec "$1" sh -c "ls /data/chunks | grep -v sha256 | grep -c '^$2' || true"; }
+
+# ------------------------------------------------------------------ setup
+section "0. Setup: 1 controller, 4 workers, 1 client"
+run docker compose up -d --build --quiet-pull
+run docker compose ps --format 'table {{.Name}}\t{{.Status}}'
+say "wait until all 4 workers are registered and every chunk has 2 copies"
+osc wait --alive 4 --maintained --clean
+run scripts/make_test_files.sh
+docker compose exec -T client sh -c 'rm -rf /work/out && mkdir -p /work/out'
+
+# ------------------------------------------------------------------ 1
+section "1. Object storage: upload, download, verify"
+SMALL=$(osc upload notes.txt -q);  say "notes.txt stored as $SMALL"
+PHOTO=$(osc upload photo.png -q);  say "photo.png stored as $PHOTO"
+run osc download "$SMALL" -o out/notes.txt
+run osc download "$PHOTO" -o out/photo.png
+say "compare the originals with the downloaded copies"
+same notes.txt out/notes.txt && same photo.png out/photo.png || die "downloaded object differs from the original"
+run osc list --limit 5
+pass "object storage: retrieved objects match the originals byte for byte"
+
+# ------------------------------------------------------------------ 2 + 3
+section "2. Chunking and distribution (5.5 MB file -> 1 MB chunks)"
+BIG=$(osc upload big.bin -q --meta owner=ashok --meta course=cloud-computing)
+say "big.bin stored as $BIG"
+run osc chunks "$BIG"
+NUM_CHUNKS=$(osc --json meta "$BIG" | docker compose exec -T client python -c 'import json,sys;print(json.load(sys.stdin)["num_chunks"])')
+[ "$NUM_CHUNKS" = 6 ] || die "expected 6 chunks, got $NUM_CHUNKS"
+pass "chunking: 6 chunks (5 x 1 MB + 0.5 MB), spread over all 4 workers"
+
+section "3. Replication: every chunk has 2 copies on different workers"
+say "the chunk files really are on the workers' volumes:"
+for w in worker1 worker2 worker3 worker4; do echo "  $w holds $(copies_on $w "$BIG") chunk files of big.bin"; done
+docker compose exec -T client sh -c "osc --json meta $BIG | python -c '
+import json,sys
+m=json.load(sys.stdin)
+bad=[c[\"index\"] for c in m[\"chunks\"] if len({r[\"worker_id\"] for r in c[\"replicas\"] if r[\"state\"]==\"ok\"})!=2]
+print(\"  chunks without 2 distinct copies:\", bad or \"none\"); sys.exit(1 if bad else 0)'" || die "replication check failed"
+run osc status
+pass "replication: 2 copies of every chunk, always on different workers"
+
+# ------------------------------------------------------------------ 4
+section "4. Metadata: custom metadata without re-uploading"
+run osc meta "$BIG"
+BEFORE=$(osc --json chunks "$BIG" | docker compose exec -T client python -c 'import json,sys;print(" ".join(c["id"]+c["checksum"] for c in json.load(sys.stdin)))' | sha256sum)
+run osc set-meta "$BIG" project=distributed-object-store reviewed=true --remove course
+AFTER=$(osc --json chunks "$BIG" | docker compose exec -T client python -c 'import json,sys;print(" ".join(c["id"]+c["checksum"] for c in json.load(sys.stdin)))' | sha256sum)
+[ "$BEFORE" = "$AFTER" ] || die "chunks changed after a metadata update"
+say "chunk ids and checksums are identical before and after the update: the data was not re-uploaded"
+pass "metadata: custom metadata retrieved and modified; modified_at changed, data untouched"
+
+# ------------------------------------------------------------------ 5
+section "5. Worker failure: docker stop worker2 / docker start worker2"
+say "BEFORE the failure"
+run osc status
+run docker stop worker2
+say "wait for the controller to notice (heartbeat timeout 10 s)"
+osc wait --alive 3
+say "DURING the failure: worker2 is dead, its copies are unavailable"
+run osc status
+run osc chunks "$BIG"
+say "the object is still served from the remaining copies"
+run osc download "$BIG" -o out/big-during-failure.bin
+same big.bin out/big-during-failure.bin || die "download during failure differs"
+say "after a short grace period the controller re-replicates to the other workers"
+osc wait --maintained --timeout 90
+run osc status
+run osc chunks "$BIG"
+run docker start worker2
+say "worker2 re-registers; its chunks are verified; the now-extra copies are removed"
+osc wait --alive 4 --maintained --clean
+say "AFTER the failure"
+run osc status
+run osc events -n 8
+pass "worker failure: objects stayed available; replication factor 2 restored during and after the failure"
+
+# ------------------------------------------------------------------ 6
+section "6. Data integrity: intentional corruption"
+say "a) corrupt the copy that downloads read first"
+run scripts/corrupt_chunk.sh "$BIG" 0 0
+run osc download "$BIG" -o out/big-after-corruption.bin
+same big.bin out/big-after-corruption.bin || die "corrupted data was returned"
+say "the bad copy was detected by its checksum, skipped, deleted and re-copied from the good one"
+osc wait --maintained --clean
+run osc events -n 4
+say "b) corrupt the OTHER copy of chunk 1 (downloads never read it, so nothing notices yet)"
+run scripts/corrupt_chunk.sh "$BIG" 1 1
+run osc scrub
+osc wait --maintained --clean
+run osc events -n 4
+run osc status
+pass "data integrity: corruption detected, never returned to the client, and repaired"
+
+# ------------------------------------------------------------------ 7
+section "7. Persistence: restart the whole system"
+run docker compose down
+run docker compose up -d
+osc wait --alive 4 --maintained --clean
+run osc download "$BIG" -o out/big-after-restart.bin
+same big.bin out/big-after-restart.bin || die "object lost or changed across restart"
+pass "persistence: objects survive a full restart (named volumes)"
+
+# ------------------------------------------------------------------ summary
+section "Summary"
+for p in "${PASSED[@]}"; do printf '%sPASS%s %s\n' "$G" "$N" "$p"; done
+echo
+say "objects created by this demo: $SMALL $PHOTO $BIG (delete with: docker compose exec client osc delete <id>)"

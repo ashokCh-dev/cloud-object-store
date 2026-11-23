@@ -1,11 +1,13 @@
 """Cluster status, events and admin scrub (extensions beyond spec §5, used by the demo)."""
 import time
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 
 from . import config, db, maintenance
+from .auth import require_admin
 
-router = APIRouter(prefix="/api/v1", tags=["cluster"])
+# Cluster state and repair are administrator-only: events mention every user's objects.
+router = APIRouter(prefix="/api/v1", tags=["cluster"], dependencies=[Depends(require_admin)])
 
 
 @router.get("/cluster/status")

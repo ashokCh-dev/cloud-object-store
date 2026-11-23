@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS objects (
     num_chunks    INTEGER NOT NULL DEFAULT 0,
     status        TEXT NOT NULL CHECK (status IN ('pending', 'complete', 'deleting')),
     created_at    TEXT NOT NULL,                  -- ISO 8601 UTC
-    modified_at   TEXT NOT NULL
+    modified_at   TEXT NOT NULL,
+    owner         TEXT                            -- username of the uploader; NULL when auth is off
 );
 CREATE INDEX IF NOT EXISTS idx_objects_created ON objects(created_at);
 
@@ -60,6 +61,13 @@ CREATE TABLE IF NOT EXISTS workers (
     disk_free        INTEGER                      -- bytes, from the last heartbeat
 );
 
+CREATE TABLE IF NOT EXISTS users (
+    username       TEXT PRIMARY KEY,
+    password_hash  TEXT NOT NULL,                 -- bcrypt
+    role           TEXT NOT NULL CHECK (role IN ('admin', 'user')),
+    updated_at     TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS events (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
     ts       TEXT NOT NULL,
@@ -91,6 +99,11 @@ def init(path: str | None = None) -> None:
     _conn.execute("PRAGMA foreign_keys=ON")
     _conn.execute("PRAGMA synchronous=NORMAL")
     _conn.executescript(SCHEMA)
+    # Databases created before ownership existed: add the column (existing objects get no owner,
+    # so only an admin can see them).
+    if "owner" not in {r["name"] for r in _conn.execute("PRAGMA table_info(objects)")}:
+        _conn.execute("ALTER TABLE objects ADD COLUMN owner TEXT")
+    _conn.execute("CREATE INDEX IF NOT EXISTS idx_objects_owner ON objects(owner)")
 
 
 def close() -> None:
@@ -183,14 +196,16 @@ def alive_workers() -> list[sqlite3.Row]:
 
 # ---- Objects ----
 
-def create_pending_object(object_id: str, name: str, content_type: str, custom: dict[str, str]) -> None:
+def create_pending_object(
+    object_id: str, name: str, content_type: str, custom: dict[str, str], owner: str | None = None
+) -> None:
     """Insert the object row first (status 'pending') so reconciliation never treats its chunks as orphans."""
     now = now_iso()
     with tx() as c:
         c.execute(
-            "INSERT INTO objects (id, name, size, content_type, num_chunks, status, created_at, modified_at)"
-            " VALUES (?, ?, 0, ?, 0, 'pending', ?, ?)",
-            (object_id, name, content_type, now, now),
+            "INSERT INTO objects (id, name, size, content_type, num_chunks, status, created_at, modified_at, owner)"
+            " VALUES (?, ?, 0, ?, 0, 'pending', ?, ?, ?)",
+            (object_id, name, content_type, now, now, owner),
         )
         c.executemany(
             "INSERT INTO custom_metadata (object_id, key, value) VALUES (?, ?, ?)",
@@ -262,14 +277,33 @@ def get_chunks_with_replicas(object_id: str) -> list[dict]:
     return list(chunks.values())
 
 
-def list_complete_objects(limit: int, offset: int) -> tuple[list[sqlite3.Row], int]:
+def list_complete_objects(limit: int, offset: int, owner: str | None = None) -> tuple[list[sqlite3.Row], int]:
+    """Complete objects, newest first. With owner, only that user's objects (None means all)."""
+    where, params = "status = 'complete'", ()
+    if owner is not None:
+        where, params = "status = 'complete' AND owner = ?", (owner,)
     rows = query(
-        "SELECT id, name, size, content_type, created_at FROM objects WHERE status = 'complete'"
+        f"SELECT id, name, size, content_type, created_at, owner FROM objects WHERE {where}"
         " ORDER BY created_at DESC, id LIMIT ? OFFSET ?",
-        (limit, offset),
+        (*params, limit, offset),
     )
-    total = query_one("SELECT COUNT(*) AS n FROM objects WHERE status = 'complete'")["n"]
+    total = query_one(f"SELECT COUNT(*) AS n FROM objects WHERE {where}", params)["n"]
     return rows, total
+
+
+# ---- Users ----
+
+def upsert_user(username: str, password_hash: str, role: str) -> None:
+    execute(
+        "INSERT INTO users (username, password_hash, role, updated_at) VALUES (?, ?, ?, ?)"
+        " ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash,"
+        " role = excluded.role, updated_at = excluded.updated_at",
+        (username, password_hash, role, now_iso()),
+    )
+
+
+def get_user(username: str) -> sqlite3.Row | None:
+    return query_one("SELECT username, password_hash, role FROM users WHERE username = ?", (username,))
 
 
 # ---- Replicas ----

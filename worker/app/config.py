@@ -9,3 +9,6 @@ DATA_DIR = os.environ.get("DATA_DIR", "/data")
 CHUNK_DIR = os.path.join(DATA_DIR, "chunks")
 
 HEARTBEAT_INTERVAL = float(os.environ.get("HEARTBEAT_INTERVAL", 3.0))
+
+# Shared secret with the controller: every /internal request must carry it (X-Internal-Token).
+INTERNAL_TOKEN = os.environ.get("INTERNAL_TOKEN", "")

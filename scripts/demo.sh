@@ -2,6 +2,9 @@
 # Full demonstration of spec §10, end to end.
 #
 #   scripts/demo.sh            run straight through (about 2 minutes)
+#
+# Authentication is on, so the demo signs in as the admin account; section 8 shows
+# two client containers signed in as two users (alice, bob).
 #   scripts/demo.sh --pause    wait for Enter between sections (for presenting)
 #
 # Needs only Docker: every client command runs in the client container, and
@@ -13,6 +16,11 @@ cd "$(dirname "$0")/.."
 # write into ./demo-data. Bash does not export UID by default; compose needs it.
 export UID
 GID=$(id -g); export GID
+
+# Authentication is on: the demo's own commands use the admin account (OAuth2
+# client_credentials grant, done by osc itself) with a token file of their own.
+export OSC_USERNAME=${OSC_USERNAME:-admin} OSC_PASSWORD=${OSC_PASSWORD:-admin123}
+OSC_ENV=(-e OSC_USERNAME="$OSC_USERNAME" -e OSC_PASSWORD="$OSC_PASSWORD" -e OSC_TOKEN_FILE=/tmp/osc-demo-admin.json)
 
 PAUSE=0
 [ "${1:-}" = "--pause" ] && PAUSE=1
@@ -28,7 +36,9 @@ section() {
 }
 say()  { printf '%s# %s%s\n' "$D" "$*" "$N"; }
 run()  { printf '%s$ %s%s\n' "$C" "$*" "$N"; "$@"; }
-osc()  { docker compose exec -T client osc "$@"; }
+osc()  { docker compose exec -T "${OSC_ENV[@]}" client osc "$@"; }
+c1()   { docker compose exec -T --index 1 client osc "$@"; }   # client container 1, its own login
+c2()   { docker compose exec -T --index 2 client osc "$@"; }   # client container 2, its own login
 pass() { printf '%sPASS%s %s\n' "$G" "$N" "$1"; PASSED+=("$1"); }
 die()  { printf '%sFAIL%s %s\n' "$R" "$N" "$1"; exit 1; }
 # sha256 of a file inside the client container (/work = ./demo-data)
@@ -68,7 +78,7 @@ pass "chunking: 6 chunks (5 x 1 MB + 0.5 MB), spread over all 4 workers"
 section "3. Replication: every chunk has 2 copies on different workers"
 say "the chunk files really are on the workers' volumes:"
 for w in worker1 worker2 worker3 worker4; do echo "  $w holds $(copies_on $w "$BIG") chunk files of big.bin"; done
-docker compose exec -T client sh -c "osc --json meta $BIG | python -c '
+docker compose exec -T "${OSC_ENV[@]}" client sh -c "osc --json meta $BIG | python -c '
 import json,sys
 m=json.load(sys.stdin)
 bad=[c[\"index\"] for c in m[\"chunks\"] if len({r[\"worker_id\"] for r in c[\"replicas\"] if r[\"state\"]==\"ok\"})!=2]
@@ -136,6 +146,38 @@ osc wait --alive 4 --maintained --clean
 run osc download "$BIG" -o out/big-after-restart.bin
 same big.bin out/big-after-restart.bin || die "object lost or changed across restart"
 pass "persistence: objects survive a full restart (named volumes)"
+
+# ------------------------------------------------------------------ 8
+section "8. Security and multiple clients: OAuth2 + JWT, ownership, admin role"
+say "a request without a bearer token is rejected"
+printf '%s$ curl -s -o /dev/null -w "%%{http_code}" localhost:8000/api/v1/objects%s\n' "$C" "$N"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' localhost:8000/api/v1/objects); echo "  HTTP $CODE"
+[ "$CODE" = 401 ] || die "expected 401 without a token, got $CODE"
+say "start a second client container; each client logs in as a different user"
+printf '%s$ docker compose up -d --scale client=2%s\n' "$C" "$N"; docker compose up -d --scale client=2 --no-recreate 2>/dev/null
+docker compose ps client --format '  {{.Name}}  {{.Status}}'
+c1 logout >/dev/null; c2 logout >/dev/null
+printf '%s$ [client 1] osc login -u alice%s\n' "$C" "$N"; c1 login -u alice -p alice123
+printf '%s$ [client 2] osc login -u bob%s\n' "$C" "$N";   c2 login -u bob -p bob123
+ALICE_OBJ=$(c1 upload notes.txt -q --meta note=private); say "alice (client 1) stored notes.txt as $ALICE_OBJ"
+printf '%s$ [client 1] osc list%s\n' "$C" "$N"; c1 list
+printf '%s$ [client 2] osc list%s\n' "$C" "$N"; c2 list
+say "bob cannot read, change or delete alice's object: to him it does not exist"
+printf '%s$ [client 2] osc meta %s%s\n' "$C" "$ALICE_OBJ" "$N"
+if c2 meta "$ALICE_OBJ"; then die "bob could read alice's object"; fi
+if c2 delete "$ALICE_OBJ" 2>/dev/null; then die "bob could delete alice's object"; fi
+say "cluster status is for administrators only"
+printf '%s$ [client 2] osc status%s\n' "$C" "$N"
+if c2 status; then die "a normal user could read cluster status"; fi
+say "the admin sees every object and who owns it"
+run osc list --limit 4
+say "workers refuse chunk requests that do not carry the controller's shared secret"
+CODE=$(docker compose exec -T --index 1 client python -c "import httpx; print(httpx.get('http://worker1:9000/internal/workers/worker1/chunks').status_code)")
+echo "  client -> worker1 directly: HTTP $CODE"
+[ "$CODE" = 401 ] || die "a worker answered a request without the internal token"
+c1 delete "$ALICE_OBJ" >/dev/null; c1 logout >/dev/null; c2 logout >/dev/null
+printf '%s$ docker compose up -d --scale client=1%s\n' "$C" "$N"; docker compose up -d --scale client=1 2>/dev/null
+pass "security: tokens required, users see only their own objects, cluster is admin-only, workers trust only the controller"
 
 # ------------------------------------------------------------------ summary
 section "Summary"

@@ -22,3 +22,15 @@ SCRUB_INTERVAL = _float("SCRUB_INTERVAL", 60.0)  # seconds between full integrit
 # How long a newly dead worker gets to come back before its chunks are copied elsewhere.
 # Avoids copying data around for short restarts, and leaves a visible degraded window in the demo.
 REPAIR_DELAY = _float("REPAIR_DELAY", 15.0)
+
+# ---- Authentication (OAuth2 token endpoint + JWT bearer tokens) ----
+AUTH_ENABLED = os.environ.get("AUTH_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+# HMAC key for signing JWTs. If empty, a random key is generated once and kept in DATA_DIR,
+# so tokens stay valid across controller restarts.
+JWT_SECRET = os.environ.get("JWT_SECRET", "")
+JWT_SECRET_PATH = os.path.join(DATA_DIR, "jwt_secret")
+JWT_TTL = _float("JWT_TTL_MINUTES", 60.0) * 60  # access-token lifetime in seconds
+# Accounts created (or updated) at startup: "name:password:role,name:password:role" (role: admin|user).
+AUTH_USERS = os.environ.get("AUTH_USERS", "")
+# Shared secret between controller and workers for the /internal API (X-Internal-Token header).
+INTERNAL_TOKEN = os.environ.get("INTERNAL_TOKEN", "")

@@ -184,6 +184,26 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-sp
 .toast { padding: 10px 14px; border-radius: 8px; background: var(--text); color: var(--bg); font-size: 13px; box-shadow: 0 6px 20px rgba(0,0,0,.18); }
 .toast.err { background: var(--bad); color: #fff; }
 
+/* ---- sign-in ---- */
+.login-wrap { position: fixed; inset: 0; z-index: 30; display: none; align-items: center; justify-content: center; padding: 16px; background: var(--bg); }
+.login-wrap.show { display: flex; }
+.login { width: min(380px, 100%); background: var(--panel); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 8px 30px rgba(16, 24, 40, .08); padding: 28px; }
+.login .brand { margin-bottom: 18px; }
+.login h2 { margin: 0 0 4px; font-size: 18px; }
+.login p { margin: 0 0 18px; color: var(--muted); font-size: 13px; }
+.login .form-row { margin-top: 10px; }
+.login .btn.primary { width: 100%; height: 36px; margin-top: 18px; }
+.login .err { color: var(--bad); font-size: 13px; min-height: 18px; margin-top: 10px; }
+.login .hint { margin-top: 14px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--border); padding-top: 12px; }
+.user { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.user .who { font-weight: 600; }
+.user .role { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--idle-bg); color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.user .role.admin { background: var(--accent-soft); color: var(--accent); }
+.usernote { display: none; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel); color: var(--muted); }
+body:not(.is-admin) .admin-only { display: none !important; }
+body:not(.is-admin) .usernote { display: block; }
+body.auth-off .user { display: none; }
+
 footer { max-width: 1400px; margin: 0 auto; padding: 0 24px 28px; font-size: 12px; color: var(--muted); }
 footer a { color: var(--accent); }
 
@@ -211,16 +231,18 @@ footer a { color: var(--accent); }
       </div>
     </div>
     <div class="spacer"></div>
-    <span class="pill ok" id="health">Loading…</span>
-    <button class="btn" id="scrubBtn" title="Re-hash every stored chunk on every alive worker, then repair">Run integrity scrub</button>
+    <span class="pill ok admin-only" id="health">Loading…</span>
+    <button class="btn admin-only" id="scrubBtn" title="Re-hash every stored chunk on every alive worker, then repair">Run integrity scrub</button>
     <div class="live" id="live"><span class="dot"></span><span id="updated">connecting…</span></div>
+    <div class="user"><span class="who" id="who"></span><span class="role" id="role"></span><button class="btn sm" id="signOut">Sign out</button></div>
   </div>
 </header>
 
 <main>
-  <div class="banner" id="banner"></div>
+  <div class="banner admin-only" id="banner"></div>
+  <div class="usernote" id="userNote"></div>
 
-  <section class="stats" aria-label="Summary">
+  <section class="stats admin-only" aria-label="Summary">
     <div class="stat"><div class="label">Objects</div><div class="value" id="sObjects">–</div></div>
     <div class="stat"><div class="label">Chunks</div><div class="value" id="sChunks">–</div></div>
     <div class="stat" id="sHealthyBox"><div class="label">Fully replicated</div><div class="value" id="sHealthy">–</div></div>
@@ -229,7 +251,7 @@ footer a { color: var(--accent); }
     <div class="stat" id="sCorruptBox"><div class="label">Corrupt copies</div><div class="value" id="sCorrupt">–</div></div>
   </section>
 
-  <section class="workers" id="workers" aria-label="Workers"></section>
+  <section class="workers admin-only" id="workers" aria-label="Workers"></section>
 
   <div class="cols">
     <div class="stack">
@@ -268,7 +290,7 @@ footer a { color: var(--accent); }
         <div class="head">
           <h2 id="dTitle">Object details</h2>
           <div class="spacer"></div>
-          <a class="btn sm" id="dDownload" hidden>Download</a>
+          <button class="btn sm" id="dDownload" hidden>Download</button>
           <button class="btn sm danger" id="dDelete" hidden>Delete</button>
         </div>
         <div class="body">
@@ -295,7 +317,7 @@ footer a { color: var(--accent); }
         </div>
       </section>
 
-      <section class="panel">
+      <section class="panel admin-only">
         <div class="head"><h2>Event log</h2><span class="count">what the system detected and repaired</span></div>
         <div class="body flush events" id="events"></div>
       </section>
@@ -309,12 +331,38 @@ footer a { color: var(--accent); }
 
 <div id="toasts"></div>
 
+<div class="login-wrap" id="loginWrap">
+  <form class="login" id="loginForm" autocomplete="on">
+    <div class="brand">
+      <svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="5" width="26" height="6" rx="2" fill="var(--accent)"/><rect x="3" y="13" width="26" height="6" rx="2" fill="var(--accent)" opacity=".7"/><rect x="3" y="21" width="26" height="6" rx="2" fill="var(--accent)" opacity=".45"/></svg>
+      <strong>Mini Distributed Object Store</strong>
+    </div>
+    <h2>Sign in</h2>
+    <p id="loginMsg">Sign in to manage your objects.</p>
+    <div class="form-row"><label for="lUser">Username</label><input class="input" id="lUser" autocomplete="username" required></div>
+    <div class="form-row"><label for="lPass">Password</label><input class="input" type="password" id="lPass" autocomplete="current-password" required></div>
+    <button class="btn primary" type="submit" id="lBtn">Sign in</button>
+    <div class="err" id="lErr"></div>
+    <div class="hint">Each browser tab keeps its own session, so two tabs can be signed in as two different users. The demo accounts are listed in the README.</div>
+  </form>
+</div>
+
 <script>
 "use strict";
 const API = "/api/v1";
 const POLL_MS = 2000;
 const $ = (id) => document.getElementById(id);
 const state = { workers: [], selected: null, last: {} };
+
+// ---------- authentication (OAuth2 password grant -> JWT bearer token, kept per browser tab) ----------
+const auth = { enabled: true, token: null, user: null, role: null };
+const store = {
+  get(k) { try { return sessionStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { v == null ? sessionStorage.removeItem(k) : sessionStorage.setItem(k, v); } catch {} },
+};
+const isAdmin = () => !auth.enabled || auth.role === "admin";
+const authHeader = () => (auth.token ? { Authorization: "Bearer " + auth.token } : {});
+
 
 // ---------- helpers ----------
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -343,7 +391,8 @@ function changed(key, data) {
 }
 
 async function api(path, opts = {}) {
-  const r = await fetch(API + path, opts);
+  const r = await fetch(API + path, { ...opts, headers: { ...(opts.headers || {}), ...authHeader() } });
+  if (r.status === 401 && auth.enabled) { signOut("Your session has expired. Please sign in again."); const e = new Error("Not signed in"); e.status = 401; throw e; }
   if (r.status === 204) return null;
   const text = await r.text();
   let body;
@@ -416,7 +465,7 @@ function renderObjects(list) {
   if (!changed("objects", [list.objects, state.selected])) return;
   $("objects").innerHTML = list.objects.map((o) => `
     <tr data-id="${esc(o.id)}" class="${o.id === state.selected ? "sel" : ""}">
-      <td><div class="oname" title="${esc(o.name)}">${esc(o.name)}</div><div class="oid">${esc(o.id)}</div></td>
+      <td><div class="oname" title="${esc(o.name)}">${esc(o.name)}</div><div class="oid">${esc(o.id)}${auth.enabled && isAdmin() ? " · " + esc(o.owner || "no owner") : ""}</div></td>
       <td class="num">${fmtBytes(o.size)}</td>
       <td class="muted"><div class="otype" title="${esc(o.content_type)}">${esc(o.content_type)}</div></td>
       <td class="num muted" title="${esc(fmtDate(o.created_at))}">${esc(fmtShortDate(o.created_at))}</td>
@@ -463,10 +512,7 @@ function renderDetails(m) {
   $("dEmpty").hidden = true;
   $("dBody").hidden = false;
   $("dTitle").textContent = m.name;
-  const dl = $("dDownload");
-  dl.hidden = $("dDelete").hidden = false;
-  dl.href = `${API}/objects/${encodeURIComponent(m.id)}`;
-  dl.setAttribute("download", m.name);
+  $("dDownload").hidden = $("dDelete").hidden = false;
 
   const field = (k, v, cls = "", title = "") => `<div class="field ${cls}"><div class="k">${k}</div><div class="v" title="${esc(title || v)}">${v}</div></div>`;
   $("dFields").innerHTML =
@@ -476,7 +522,8 @@ function renderDetails(m) {
     field("Chunks", `${m.num_chunks} × up to ${fmtBytes(m.chunk_size)}`) +
     field("Checksum (SHA-256)", `<span class="mono">${esc(m.checksum)}</span>`, "", m.checksum) +
     field("Created", esc(fmtDate(m.created_at))) +
-    field("Last modified", esc(fmtDate(m.modified_at)));
+    field("Last modified", esc(fmtDate(m.modified_at))) +
+    (auth.enabled ? field("Owner", esc(m.owner || "– (uploaded before sign-in existed)")) : "");
 
   const meta = Object.entries(m.custom_metadata);
   $("dMeta").innerHTML = meta.map(([k, v]) => `
@@ -484,7 +531,9 @@ function renderDetails(m) {
     <td class="act"><button class="btn sm danger" data-remove="${esc(k)}" title="Remove this key">Remove</button></td></tr>`).join("")
     || `<tr><td class="muted" colspan="3">No custom metadata.</td></tr>`;
 
-  const workers = state.workers;
+  // Admins get the worker list from cluster status; users see the workers holding their chunks.
+  const workers = state.workers.length ? state.workers
+    : [...new Set(m.chunks.flatMap((c) => c.replicas.map((r) => r.worker_id)))].sort();
   $("mapHead").innerHTML = `<tr><th>Chunk</th><th class="num">Size</th>${workers.map((w) => `<th class="w">${esc(w)}</th>`).join("")}<th class="num">Available</th></tr>`;
   $("mapBody").innerHTML = m.chunks.map((c) => {
     let available = 0, order = 0;
@@ -594,6 +643,7 @@ function uploadFile(file, meta) {
     if (Object.keys(meta).length) fd.append("metadata", JSON.stringify(meta));
     const x = new XMLHttpRequest();
     x.open("POST", API + "/objects");
+    if (auth.token) x.setRequestHeader("Authorization", "Bearer " + auth.token);
     x.upload.onprogress = (e) => { if (e.lengthComputable) $("progress").firstElementChild.style.width = (100 * e.loaded / e.total) + "%"; };
     x.onload = () => {
       let b = {};
@@ -646,23 +696,117 @@ $("scrubBtn").addEventListener("click", async () => {
 let timer = null;
 async function refresh() {
   clearTimeout(timer);
+  if (auth.enabled && !auth.token) return;  // signed out: the sign-in form is showing
   try {
-    const [status, list, ev] = await Promise.all([
-      api("/cluster/status"), api("/objects?limit=200"), api("/cluster/events?limit=80"),
-    ]);
-    renderStatus(status);
-    renderObjects(list);
-    renderEvents(ev.events);
+    if (isAdmin()) {
+      const [status, list, ev] = await Promise.all([
+        api("/cluster/status"), api("/objects?limit=200"), api("/cluster/events?limit=80"),
+      ]);
+      renderStatus(status);
+      renderObjects(list);
+      renderEvents(ev.events);
+    } else {
+      state.workers = [];
+      renderObjects(await api("/objects?limit=200"));
+    }
     await loadDetails();
     $("live").className = "live";
     $("updated").textContent = "Live · " + fmtTime(new Date().toISOString());
   } catch (e) {
+    if (e.status === 401) return;
     $("live").className = "live off";
-    $("updated").textContent = "Controller unreachable";
+    $("updated").textContent = e.status ? "Error: " + e.message : "Controller unreachable";
   }
   timer = setTimeout(refresh, POLL_MS);
 }
-refresh();
+
+// ---------- sign in / sign out ----------
+function applySession() {
+  document.body.classList.toggle("is-admin", isAdmin());
+  document.body.classList.toggle("auth-off", !auth.enabled);
+  $("who").textContent = auth.user || "";
+  $("role").textContent = auth.role || "";
+  $("role").className = "role " + (auth.role || "");
+  $("userNote").textContent = `Signed in as ${auth.user}. You see only the objects you uploaded. ` +
+    "Cluster health, workers and the event log are visible to administrators.";
+  $("loginWrap").classList.remove("show");
+}
+
+function signOut(message) {
+  clearTimeout(timer);
+  auth.token = auth.user = auth.role = null;
+  store.set("osToken", null); store.set("osUser", null); store.set("osRole", null);
+  clearSelection();
+  state.last = {};
+  state.workers = [];
+  $("objects").innerHTML = "";
+  $("lErr").textContent = "";
+  $("loginMsg").textContent = message || "Sign in to manage your objects.";
+  $("loginWrap").classList.add("show");
+  setTimeout(() => $("lUser").focus(), 0);
+}
+
+$("signOut").addEventListener("click", () => signOut("You have signed out."));
+
+$("loginForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = $("lBtn");
+  btn.disabled = true; $("lErr").textContent = "";
+  try {
+    const r = await fetch(API + "/auth/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "password", username: $("lUser").value.trim(), password: $("lPass").value }),
+    });
+    const b = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(b.error_description || b.message || "Sign-in failed");
+    auth.token = b.access_token; auth.user = b.username; auth.role = b.role;
+    store.set("osToken", auth.token); store.set("osUser", auth.user); store.set("osRole", auth.role);
+    $("lPass").value = "";
+    applySession();
+    refresh();
+  } catch (err) {
+    $("lErr").textContent = err.message === "Failed to fetch" ? "Controller unreachable." : err.message;
+  } finally { btn.disabled = false; }
+});
+
+// Download through fetch so the request carries the bearer token, then hand the file to the browser.
+$("dDownload").addEventListener("click", async () => {
+  const id = state.selected, btn = $("dDownload");
+  if (!id) return;
+  btn.disabled = true; btn.textContent = "Downloading…";
+  try {
+    const r = await fetch(`${API}/objects/${encodeURIComponent(id)}`, { headers: authHeader() });
+    if (r.status === 401) { signOut("Your session has expired. Please sign in again."); return; }
+    if (!r.ok) { const b = await r.json().catch(() => ({})); throw new Error(b.message || `Download failed (HTTP ${r.status})`); }
+    const blob = await r.blob();
+    const expected = Number(r.headers.get("content-length"));
+    if (expected && blob.size !== expected) throw new Error("Download was interrupted: the server could not read every chunk.");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = $("dTitle").textContent || id;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  } catch (err) { toast(err.message, true); }
+  finally { btn.disabled = false; btn.textContent = "Download"; }
+});
+
+(async function start() {
+  try {
+    const cfg = await (await fetch(API + "/auth/config")).json();
+    auth.enabled = cfg.auth_enabled;
+  } catch { auth.enabled = true; }
+  if (!auth.enabled) { applySession(); refresh(); return; }
+  auth.token = store.get("osToken");
+  if (auth.token) {
+    try {
+      const me = await api("/auth/me");
+      auth.user = me.username; auth.role = me.role;
+      applySession(); refresh(); return;
+    } catch { /* expired: api() already showed the sign-in form */ return; }
+  }
+  signOut();
+})();
 </script>
 </body>
 </html>

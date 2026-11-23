@@ -8,6 +8,11 @@ chunks are stored (spec §5.2). Run inside the client container:
     docker compose exec client osc download <id> -o copy.bin
     docker compose exec client osc chunks <id>
     docker compose exec client osc status
+
+Authentication: log in once with `osc login` (OAuth2 password grant). The JWT access
+token is kept in $OSC_TOKEN_FILE (default /tmp/osc-token.json, so each client container
+has its own login). Alternatively set OSC_USERNAME and OSC_PASSWORD: osc then logs in by
+itself (OAuth2 client_credentials grant) whenever it has no valid token.
 """
 import hashlib
 import json
@@ -21,6 +26,7 @@ import typer
 
 CONTROLLER_URL = os.environ.get("CONTROLLER_URL", "http://localhost:8000").rstrip("/")
 API = f"{CONTROLLER_URL}/api/v1"
+TOKEN_FILE = os.environ.get("OSC_TOKEN_FILE", "/tmp/osc-token.json")
 
 app = typer.Typer(
     help="Client for the Mini Distributed Cloud Object Store.",
@@ -38,16 +44,80 @@ def fail(message: str, code: int = 1) -> None:
     raise typer.Exit(code)
 
 
-def request(method: str, path: str, **kwargs) -> httpx.Response:
+# ---------------------------------------------------------------- authentication
+
+def load_token() -> dict | None:
     try:
-        return httpx.request(method, f"{API}{path}", timeout=kwargs.pop("timeout", 60), **kwargs)
+        with open(TOKEN_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def save_token(body: dict) -> None:
+    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # readable only by us
+    with os.fdopen(fd, "w") as f:
+        json.dump({"access_token": body["access_token"], "username": body.get("username"),
+                   "role": body.get("role"), "expires_at": time.time() + body.get("expires_in", 0)}, f)
+
+
+def auth_headers() -> dict[str, str]:
+    tok = load_token()
+    return {"Authorization": f"Bearer {tok['access_token']}"} if tok else {}
+
+
+def get_token(data: dict, auth: tuple[str, str] | None = None) -> httpx.Response:
+    try:
+        return httpx.post(f"{API}/auth/token", data=data, auth=auth, timeout=30)
     except httpx.HTTPError as e:
         fail(f"controller unreachable at {CONTROLLER_URL}: {e}")
+
+
+def auto_login() -> bool:
+    """Log in with OSC_USERNAME/OSC_PASSWORD (client_credentials grant), if they are set."""
+    user, secret = os.environ.get("OSC_USERNAME"), os.environ.get("OSC_PASSWORD")
+    if not user or not secret:
+        return False
+    r = get_token({"grant_type": "client_credentials"}, auth=(user, secret))
+    if r.status_code != 200:
+        return False
+    save_token(r.json())
+    return True
+
+
+def ensure_token() -> None:
+    tok = load_token()
+    if tok is None or tok.get("expires_at", 0) < time.time() + 10:
+        auto_login()
+
+
+def request(method: str, path: str, **kwargs) -> httpx.Response:
+    timeout = kwargs.pop("timeout", 60)
+    ensure_token()
+    for attempt in range(2):
+        try:
+            r = httpx.request(method, f"{API}{path}", timeout=timeout, headers=auth_headers(), **kwargs)
+        except httpx.HTTPError as e:
+            fail(f"controller unreachable at {CONTROLLER_URL}: {e}")
+        if r.status_code == 401 and attempt == 0 and auto_login():
+            for v in kwargs.values():  # rewind uploaded files before resending
+                if isinstance(v, dict):
+                    for item in v.values():
+                        f = item[1] if isinstance(item, tuple) and len(item) > 1 else None
+                        if hasattr(f, "seek"):
+                            f.seek(0)
+            continue
+        return r
+    return r
 
 
 def check(r: httpx.Response, *ok: int) -> httpx.Response:
     if r.status_code in ok:
         return r
+    if r.status_code == 401:
+        fail("not logged in, or the session expired: run `osc login` (or set OSC_USERNAME/OSC_PASSWORD)")
+    if r.status_code == 403:
+        fail("permission denied: this command needs an administrator account")
     try:
         body = r.json()
         msg = f"{body.get('error', 'error')}: {body.get('message', r.text)}"
@@ -94,6 +164,7 @@ def print_metadata(m: dict) -> None:
     typer.echo(f"Chunks         {m['num_chunks']} x {human_size(m['chunk_size'])} max")
     typer.echo(f"Created        {m['created_at']}")
     typer.echo(f"Modified       {m['modified_at']}")
+    typer.echo(f"Owner          {m.get('owner') or '-'}")
     if m["custom_metadata"]:
         typer.echo("Custom metadata")
         width = max(len(k) for k in m["custom_metadata"])
@@ -128,6 +199,47 @@ def print_chunks(m: dict) -> None:
 def main(json_out: bool = typer.Option(False, "--json", help="Print raw JSON responses.")) -> None:
     """Talk to the controller at $CONTROLLER_URL."""
     state["json"] = json_out
+
+
+@app.command()
+def login(
+    username: str = typer.Option(..., "--username", "-u", prompt=True, help="Account name"),
+    password: str = typer.Option(..., "--password", "-p", prompt=True, hide_input=True, help="Password"),
+) -> None:
+    """Log in (OAuth2 password grant) and keep the access token for later commands."""
+    r = get_token({"grant_type": "password", "username": username, "password": password})
+    if r.status_code != 200:
+        try:
+            msg = r.json().get("error_description") or r.text
+        except ValueError:
+            msg = r.text
+        fail(f"login failed: {msg}")
+    body = r.json()
+    save_token(body)
+    if not emit({k: body[k] for k in ("username", "role", "expires_in")}):
+        typer.secho(f"logged in as {body['username']} ({body['role']}); token valid for "
+                    f"{body['expires_in'] // 60} minutes", fg=typer.colors.GREEN)
+
+
+@app.command()
+def logout() -> None:
+    """Forget the stored access token."""
+    try:
+        os.remove(TOKEN_FILE)
+    except FileNotFoundError:
+        pass
+    typer.echo("logged out")
+
+
+@app.command()
+def whoami() -> None:
+    """Show which account this client is using."""
+    me = check(request("GET", "/auth/me"), 200).json()
+    if not emit(me):
+        if not me["auth_enabled"]:
+            typer.echo("authentication is disabled on the controller (everyone has full access)")
+        else:
+            typer.echo(f"{me['username']} ({me['role']})")
 
 
 @app.command()
@@ -176,8 +288,9 @@ def download(
     """Download an object (GET /api/v1/objects/{id}) and verify its sha256."""
     h = hashlib.sha256()
     received = 0
+    ensure_token()  # streams cannot be retried, so renew an expired token first
     try:
-        with httpx.stream("GET", f"{API}/objects/{object_id}", timeout=600) as r:
+        with httpx.stream("GET", f"{API}/objects/{object_id}", timeout=600, headers=auth_headers()) as r:
             if r.status_code != 200:
                 r.read()
                 check(r, 200)
@@ -255,9 +368,10 @@ def list_objects(
     if not body["objects"]:
         typer.echo("no objects stored")
         return
-    typer.echo(f"{'object id':<36}  {'size':>12}  {'content type':<26}  name")
+    typer.echo(f"{'object id':<36}  {'size':>12}  {'content type':<26}  {'owner':<10}  name")
     for o in body["objects"]:
-        typer.echo(f"{o['id']:<36}  {o['size']:>12}  {o['content_type'][:26]:<26}  {o['name']}")
+        owner = o.get("owner") or "-"
+        typer.echo(f"{o['id']:<36}  {o['size']:>12}  {o['content_type'][:26]:<26}  {owner[:10]:<10}  {o['name']}")
     end = body["offset"] + len(body["objects"])
     typer.echo(f"showing {body['offset'] + 1}-{end} of {body['total']}")
 

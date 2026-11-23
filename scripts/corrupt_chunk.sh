@@ -18,7 +18,10 @@ OBJECT_ID=$1
 INDEX=${2:-0}
 COPY=${3:-0}
 
-read -r WORKER CHUNK_ID < <(docker compose exec -T client osc locate "$OBJECT_ID" --index "$INDEX" --position "$COPY")
+# osc uses the client container's own login, or OSC_USERNAME/OSC_PASSWORD if they are set here.
+ENV=()
+[ -n "${OSC_USERNAME:-}" ] && ENV=(-e OSC_USERNAME="$OSC_USERNAME" -e OSC_PASSWORD="${OSC_PASSWORD:-}" -e OSC_TOKEN_FILE=/tmp/osc-demo-admin.json)
+read -r WORKER CHUNK_ID < <(docker compose exec -T "${ENV[@]}" client osc locate "$OBJECT_ID" --index "$INDEX" --position "$COPY")
 FILE=/data/chunks/$CHUNK_ID
 
 before=$(docker exec "$WORKER" sha256sum "$FILE" | cut -c1-16)

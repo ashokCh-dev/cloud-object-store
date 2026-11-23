@@ -7,7 +7,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 
-from . import api_cluster, api_internal, api_public, config, db, errors, maintenance, workers
+from . import api_cluster, api_internal, api_public, auth, config, db, errors, maintenance, workers
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -25,6 +25,7 @@ logging.getLogger("uvicorn.access").addFilter(lambda r: not _QUIET.search(r.getM
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init()
+    auth.init()
     await workers.start()
     await maintenance.start()
     yield
@@ -35,6 +36,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Mini Object Store — Controller", version="0.5.0", lifespan=lifespan)
 errors.install(app)
+app.include_router(auth.router)
 app.include_router(api_public.router)
 app.include_router(api_cluster.router)
 app.include_router(api_internal.router)
@@ -53,4 +55,5 @@ def health() -> dict:
         "role": "controller",
         "chunk_size": config.CHUNK_SIZE,
         "replication_factor": config.REPLICATION_FACTOR,
+        "auth_enabled": config.AUTH_ENABLED,
     }

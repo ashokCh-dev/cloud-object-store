@@ -1,15 +1,17 @@
 """Internal API served by the controller (spec §6): worker registration and heartbeat."""
 import logging
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
 from . import config, db, maintenance
+from .auth import require_internal
 from .errors import api_error
 
 log = logging.getLogger("controller.internal")
 
-router = APIRouter(prefix="/internal/workers", tags=["internal"])
+# Only workers know the shared secret, so nobody else can register a fake worker.
+router = APIRouter(prefix="/internal/workers", tags=["internal"], dependencies=[Depends(require_internal)])
 
 
 class RegisterIn(BaseModel):

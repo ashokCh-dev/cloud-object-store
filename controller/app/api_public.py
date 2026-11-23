@@ -8,15 +8,17 @@ import os
 import uuid
 from urllib.parse import quote
 
-from fastapi import APIRouter, File, Form, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from . import config, db, maintenance, ops, workers
+from .auth import current_user
 from .chunking import chunk_id as make_chunk_id
 from .chunking import read_chunk
 from .errors import api_error
 from .placement import choose_workers
+from .security import Principal
 
 log = logging.getLogger("controller.api")
 
@@ -91,6 +93,7 @@ def object_metadata(obj) -> dict:
         "chunk_size": config.CHUNK_SIZE,
         "created_at": obj["created_at"],
         "modified_at": obj["modified_at"],
+        "owner": obj["owner"],
         "custom_metadata": db.get_custom_metadata(obj["id"]),
         "chunks": [
             {
@@ -108,10 +111,11 @@ def object_metadata(obj) -> dict:
     }
 
 
-def get_visible_object(object_id: str):
-    """Object row for a client request: 404 if unknown or still uploading, 409 if being deleted."""
+def get_visible_object(object_id: str, user: Principal):
+    """Object row for a client request: 404 if unknown, still uploading or owned by someone
+    else (so other users cannot even learn that it exists), 409 if being deleted."""
     obj = db.get_object(object_id)
-    if obj is None or obj["status"] == "pending":
+    if obj is None or obj["status"] == "pending" or not (user.is_admin or obj["owner"] == user.username):
         raise api_error(404, "object_not_found", f"object {object_id} does not exist")
     if obj["status"] == "deleting":
         raise api_error(409, "object_being_deleted", f"object {object_id} is being deleted")
@@ -151,6 +155,7 @@ async def _rollback(object_id: str, written: list[tuple[str, str]], alive: dict[
 async def upload_object(
     file: UploadFile | None = File(default=None, description="The object's binary data"),
     metadata: str | None = Form(default=None, description="JSON object of custom key-value metadata"),
+    user: Principal = Depends(current_user),
 ):
     if file is None:
         raise api_error(400, "missing_file", "multipart field 'file' is required")
@@ -175,15 +180,17 @@ async def upload_object(
     object_id = str(uuid.uuid4())
     ops.uploads_in_progress.add(object_id)  # before the row exists, so maintenance never sees it as stale
     try:
-        return await _store_object(object_id, name, content_type, custom, file, alive)
+        owner = user.username if config.AUTH_ENABLED else None
+        return await _store_object(object_id, name, content_type, custom, file, alive, owner)
     finally:
         ops.uploads_in_progress.discard(object_id)
 
 
 async def _store_object(
-    object_id: str, name: str, content_type: str, custom: dict[str, str], file: UploadFile, alive: dict[str, str]
+    object_id: str, name: str, content_type: str, custom: dict[str, str], file: UploadFile,
+    alive: dict[str, str], owner: str | None,
 ):
-    db.create_pending_object(object_id, name, content_type, custom)
+    db.create_pending_object(object_id, name, content_type, custom, owner)
 
     counts = db.replica_counts()
     whole = hashlib.sha256()
@@ -219,7 +226,8 @@ async def _store_object(
         await file.close()
 
     db.complete_object(object_id, size, whole.hexdigest(), idx)
-    db.add_event("object_uploaded", f"{name} ({size} bytes, {idx} chunks) stored as {object_id}")
+    by = f" by {owner}" if owner else ""
+    db.add_event("object_uploaded", f"{name} ({size} bytes, {idx} chunks) stored as {object_id}{by}")
     log.info("uploaded %s as %s: %d bytes in %d chunks", name, object_id, size, idx)
     body = object_metadata(db.get_object(object_id))
     return JSONResponse(status_code=201, content=body, headers={"Location": f"/api/v1/objects/{object_id}"})
@@ -243,8 +251,8 @@ async def _stream_chunks(object_id: str, chunks: list[dict]):
 
 
 @router.get("/{object_id}")
-async def download_object(object_id: str):
-    obj = get_visible_object(object_id)
+async def download_object(object_id: str, user: Principal = Depends(current_user)):
+    obj = get_visible_object(object_id, user)
     chunks = db.get_chunks_with_replicas(object_id)
     # Check before sending anything: every chunk needs at least one available copy.
     lost = [c["idx"] for c in chunks if not ops.available(c["replicas"])]
@@ -268,8 +276,8 @@ async def download_object(object_id: str):
 # ---------------------------------------------------------------- metadata
 
 @router.get("/{object_id}/metadata")
-def get_metadata(object_id: str):
-    return object_metadata(get_visible_object(object_id))
+def get_metadata(object_id: str, user: Principal = Depends(current_user)):
+    return object_metadata(get_visible_object(object_id, user))
 
 
 @router.patch(
@@ -282,9 +290,9 @@ def get_metadata(object_id: str):
         }
     },
 )
-async def patch_metadata(object_id: str, request: Request):
+async def patch_metadata(object_id: str, request: Request, user: Principal = Depends(current_user)):
     """Add or update custom metadata keys; a null value removes the key. Object data is not touched."""
-    get_visible_object(object_id)  # 404 / 409 before looking at the body
+    get_visible_object(object_id, user)  # 404 / 409 before looking at the body
     raw = await request.body()
     if not raw.strip():
         raise api_error(400, "invalid_metadata", "request body must be a JSON object")
@@ -304,17 +312,18 @@ async def patch_metadata(object_id: str, request: Request):
 # ---------------------------------------------------------------- delete
 
 @router.delete("/{object_id}", status_code=204)
-async def delete_object(object_id: str):
-    obj = get_visible_object(object_id)
+async def delete_object(object_id: str, user: Principal = Depends(current_user)):
+    obj = get_visible_object(object_id, user)
     if not db.mark_deleting(object_id):
         # Lost a race with another delete (or the object vanished): re-check for the right code.
-        get_visible_object(object_id)
+        get_visible_object(object_id, user)
         raise api_error(409, "conflict", f"object {object_id} changed state during the delete")
     # No await between mark_deleting() and purge_object() registering the delete as in
     # progress, so maintenance never mistakes it for a delete left over from a crash.
     deleted, left_behind = await ops.purge_object(object_id)
     note = f"; {left_behind} copies on offline workers will be removed when they return" if left_behind else ""
-    db.add_event("object_deleted", f"{obj['name']} ({object_id}) deleted, {deleted} chunk copies removed{note}")
+    by = f" by {user.username}" if config.AUTH_ENABLED else ""
+    db.add_event("object_deleted", f"{obj['name']} ({object_id}) deleted{by}, {deleted} chunk copies removed{note}")
     log.info("deleted %s: %d copies removed, %d left behind", object_id, deleted, left_behind)
     return Response(status_code=204)
 
@@ -325,8 +334,10 @@ async def delete_object(object_id: str):
 def list_objects(
     limit: int = Query(default=50, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
+    user: Principal = Depends(current_user),
 ):
-    rows, total = db.list_complete_objects(limit, offset)
+    """Objects visible to the caller: their own, or all of them for an admin."""
+    rows, total = db.list_complete_objects(limit, offset, owner=None if user.is_admin else user.username)
     return {
         "objects": [dict(r) for r in rows],
         "total": total,

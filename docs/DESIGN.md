@@ -39,11 +39,12 @@ The controller's metadata is stored in SQLite, in WAL mode with foreign keys ena
 
 | Table | Contents |
 |---|---|
-| `objects` | id (uuid4), name, size, content_type, checksum (sha256 of the whole object), num_chunks, status (`pending`/`complete`/`deleting`), created_at, modified_at |
+| `objects` | id (uuid4), name, size, content_type, checksum (sha256 of the whole object), num_chunks, status (`pending`/`complete`/`deleting`), created_at, modified_at, owner (the uploading user) |
 | `custom_metadata` | (object_id, key) → value; deleted along with the object |
 | `chunks` | id = `<object_id>-<index:05d>`, object_id, idx, size, checksum (sha256); deleted along with the object |
 | `replicas` | (chunk_id, worker_id) → state (`ok`/`corrupt`); deleted along with the chunk |
 | `workers` | id, url, status (`alive`/`dead`), last_heartbeat, last reported chunk count and free disk |
+| `users` | username, bcrypt password hash, role (`admin`/`user`); written from `AUTH_USERS` at startup |
 | `events` | timestamped log of what the system detected and did (shown by `osc events`) |
 
 **The checksum in `chunks` is the authority for integrity.** A copy is good only if its bytes hash to that value. The checksum file stored by the worker exists only so the worker can check itself.
@@ -155,9 +156,31 @@ The controller serves a single static page at `GET /` (`controller/app/static/in
 
 Stopping workers and corrupting data are deliberately not buttons: the spec asks for `docker stop worker2`, and `scripts/corrupt_chunk.sh` damages files directly on the worker. The console only shows how the system reacts.
 
+## Authentication and access control
+
+Authentication is on by default (`AUTH_ENABLED=true`); turning it off restores the open API exactly as the spec lists it.
+
+**Tokens.** The controller is its own OAuth2 authorization server, so no external identity provider is needed and the project still runs offline. `POST /api/v1/auth/token` takes a form-encoded request with one of two standard grants:
+- `password` (username and password): used by people, the web console and `osc login`
+- `client_credentials` (client id and secret, as form fields or HTTP Basic): used by programs, and by `osc` when `OSC_USERNAME`/`OSC_PASSWORD` are set
+
+It returns a JWT signed with HMAC-SHA256. Claims: `sub` (user), `role` (`admin` or `user`), `iss`, `iat`, `exp` (60 minutes) and a random `jti`. Every `/api/v1` request must send it as `Authorization: Bearer <token>`. The signature, issuer and expiry are checked on every request, and the user's role is read again from the database, so a token cannot outlive a deleted account or a changed role. Errors use the OAuth2 codes (`invalid_grant`, `invalid_client`, `unsupported_grant_type`); a missing or bad token gets `401` with `WWW-Authenticate: Bearer`.
+
+**Accounts.** `AUTH_USERS` (`name:password:role,...`) is written to a `users` table at startup, with passwords stored as bcrypt hashes. A failed login for an unknown user still runs one bcrypt comparison, so response time does not reveal which user names exist. The signing key comes from `JWT_SECRET`; if that is empty, a random key is generated once and kept on the controller's volume, so tokens survive a restart.
+
+**Ownership.** Each object records the user who uploaded it. Users can list, download, edit and delete only their own objects. Someone else's object returns `404`, the same as an object that does not exist, so users cannot discover what others have stored. Admins see every object. The cluster status, events and scrub endpoints are admin-only (`403` for users), because events name every user's objects.
+
+**Internal API.** User tokens protect only the public API, so the controller and the workers share a second secret, `INTERNAL_TOKEN`, sent as `X-Internal-Token`:
+- The controller rejects worker registrations and heartbeats without it, so no one can add a fake worker.
+- Every worker rejects `/internal` requests without it. Otherwise any container on the Docker network (a client container, for example) could read or delete chunks directly and bypass ownership.
+
+**Clients.** `osc` keeps its token in a file inside its own container (`/tmp`), so each client container can be signed in as a different user. The web console keeps its token in the tab's `sessionStorage`, so each tab is its own session. It downloads through `fetch`, because a plain link cannot send the `Authorization` header.
+
+**Not covered.** Traffic is plain HTTP, so tokens and passwords are readable on the network. Outside a single machine, a TLS reverse proxy would go in front of port 8000. There is no rate limiting of login attempts, and no way to revoke a single token before it expires other than deleting the account.
+
 ## Verification
 
-- `tests/test_chunking.py` and `tests/test_placement.py`: unit tests for exact 1 MB chunking (including 0-byte files and short reads), distinct and balanced placement, pair variety and read order.
+- `tests/test_chunking.py`, `tests/test_placement.py` and `tests/test_security.py`: unit tests for exact 1 MB chunking (including 0-byte files and short reads), distinct and balanced placement, pair variety, read order, password hashing and JWT creation, expiry and tamper detection.
 - `tests/test_e2e.py`: tests against the running stack. They cover:
   - round trips from 0 bytes to 5.5 MB
   - chunk files on disk
@@ -166,4 +189,5 @@ Stopping workers and corrupting data are deliberately not buttons: the spec asks
   - worker failure and recovery
   - corruption of the first-read copy and of an unread copy
   - both copies corrupt
-- `scripts/demo.sh`: every demonstration in SPEC §10, with each step checked automatically.
+  - authentication: missing, forged and tampered tokens, both OAuth2 grants, ownership between users, admin-only endpoints and the internal shared secret
+- `scripts/demo.sh`: every demonstration in SPEC §10, plus persistence and a security section with two client containers signed in as different users, with each step checked automatically.

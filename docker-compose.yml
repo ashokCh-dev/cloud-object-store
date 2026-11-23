@@ -19,6 +19,7 @@ x-worker: &worker
 x-worker-env: &worker-env
   CONTROLLER_URL: http://controller:8000
   HEARTBEAT_INTERVAL: "3"
+  INTERNAL_TOKEN: ${INTERNAL_TOKEN:-change-me-internal-secret}
 
 services:
   controller:
@@ -33,6 +34,13 @@ services:
       MAINTENANCE_TICK: "2"
       SCRUB_INTERVAL: "60"
       REPAIR_DELAY: "15"       # grace before copying a dead worker's chunks elsewhere
+      # Authentication: OAuth2 token endpoint + JWT bearer tokens (see README, Authentication).
+      AUTH_ENABLED: ${AUTH_ENABLED:-true}
+      JWT_TTL_MINUTES: "60"
+      JWT_SECRET: ${JWT_SECRET:-}  # empty: a random key is generated and kept on the volume
+      # Demo accounts, name:password:role. Override with AUTH_USERS=... for anything but a demo.
+      AUTH_USERS: ${AUTH_USERS:-admin:admin123:admin,alice:alice123:user,bob:bob123:user}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-change-me-internal-secret}  # shared with the workers
     volumes:
       - controller-data:/data
     networks: [objstore]

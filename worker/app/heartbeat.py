@@ -58,7 +58,8 @@ async def _heartbeat(client: httpx.AsyncClient) -> bool:
 
 
 async def run() -> None:
-    async with httpx.AsyncClient(timeout=5.0) as client:
+    headers = {"X-Internal-Token": config.INTERNAL_TOKEN} if config.INTERNAL_TOKEN else None
+    async with httpx.AsyncClient(timeout=5.0, headers=headers) as client:
         while True:
             await _register(client)
             while True:

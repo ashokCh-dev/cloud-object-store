@@ -1,6 +1,7 @@
 """Worker entry point: chunk storage API (spec §6) plus registration/heartbeat."""
 import asyncio
 import contextlib
+import hmac
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -21,6 +22,8 @@ log = logging.getLogger("worker")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     store.init()
+    if not config.INTERNAL_TOKEN:
+        log.warning("INTERNAL_TOKEN is empty: the chunk API is open to every container on the network")
     # Start registration in the background and return at once, so the server is
     # listening before the controller learns about us (docs/DESIGN.md).
     task = asyncio.create_task(heartbeat.run())
@@ -48,6 +51,17 @@ async def http_error(request: Request, exc: StarletteHTTPException):
 @app.exception_handler(RequestValidationError)
 async def validation_error(request: Request, exc: RequestValidationError):
     return JSONResponse(status_code=400, content={"error": "invalid_request", "message": str(exc.errors())})
+
+
+@app.middleware("http")
+async def require_internal_token(request: Request, call_next):
+    """Only the controller (which knows the shared secret) may use the chunk API.
+    Without this, any container on the network could read or delete chunks directly,
+    bypassing the controller's authentication and ownership checks."""
+    if (config.INTERNAL_TOKEN and request.url.path.startswith("/internal/")
+            and not hmac.compare_digest(request.headers.get("x-internal-token", ""), config.INTERNAL_TOKEN)):
+        return JSONResponse(status_code=401, content={"error": "unauthorized", "message": "missing or wrong X-Internal-Token"})
+    return await call_next(request)
 
 
 def _check_id(chunk_id: str) -> None:

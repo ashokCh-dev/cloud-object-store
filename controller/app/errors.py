@@ -10,6 +10,8 @@ log = logging.getLogger("controller.errors")
 
 _DEFAULT_CODES = {
     400: "invalid_request",
+    401: "unauthorized",
+    403: "forbidden",
     404: "not_found",
     405: "method_not_allowed",
     409: "conflict",
@@ -18,9 +20,9 @@ _DEFAULT_CODES = {
 }
 
 
-def api_error(status: int, code: str, message: str) -> HTTPException:
+def api_error(status: int, code: str, message: str, headers: dict[str, str] | None = None) -> HTTPException:
     """Build an exception that the handlers below turn into a JSON error body."""
-    return HTTPException(status_code=status, detail={"error": code, "message": message})
+    return HTTPException(status_code=status, detail={"error": code, "message": message}, headers=headers)
 
 
 def install(app: FastAPI) -> None:

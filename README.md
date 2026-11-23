@@ -28,7 +28,7 @@ Requires Docker with Compose v2 (`docker compose`). Nothing else is needed on th
 export UID GID=$(id -g)               # Linux: lets the client container write ./demo-data as you
 docker compose up -d --build          # build and start 1 controller, 4 workers, 1 client
 docker compose ps                     # all containers should be Up (healthy)
-scripts/demo.sh                       # run every required demonstration (~1.5 min)
+scripts/demo.sh                       # run every required demonstration, plus security (~2 min)
 scripts/demo.sh --pause               # same, but wait for Enter between sections
 ```
 
@@ -41,9 +41,26 @@ scripts/demo.sh --pause               # same, but wait for Enter between section
 | API docs (Swagger UI) | <http://localhost:8000/docs> |
 | More clients | `docker compose up -d --scale client=2` |
 
+## Authentication
+
+Authentication is **on by default**. The controller is its own OAuth2 server: clients get a signed **JWT access token** from `POST /api/v1/auth/token` and send it as `Authorization: Bearer <token>` with every `/api/v1` request. Requests without a valid token get `401`.
+
+| Account (demo) | Password | Role | Can do |
+|---|---|---|---|
+| `admin` | `admin123` | admin | every object, plus cluster status, events and scrub |
+| `alice` | `alice123` | user | only the objects she uploaded |
+| `bob` | `bob123` | user | only the objects he uploaded |
+
+- **Ownership:** every object records who uploaded it. A user who asks for someone else's object gets `404`, exactly as if it did not exist, so users cannot even find out what others have stored. Admins see everything.
+- **Admin-only endpoints:** `/api/v1/cluster/*` and `/api/v1/admin/scrub` return `403` to normal users, because cluster events mention every user's objects.
+- **Grants:** `password` (people, the web console, `osc login`) and `client_credentials` (programs; `osc` uses it when `OSC_USERNAME`/`OSC_PASSWORD` are set). Tokens are HS256-signed, last 60 minutes, and carry the user name and role. Passwords are stored as bcrypt hashes.
+- **Internal API:** controller and workers share a secret (`INTERNAL_TOKEN`). Workers reject `/internal` requests without it, so no other container can read or delete chunks directly and bypass ownership. The controller rejects worker registrations without it, so nobody can add a fake worker.
+- **Configuration:** accounts come from `AUTH_USERS` (`name:password:role,...`). Set `AUTH_USERS`, `JWT_SECRET` and `INTERNAL_TOKEN` in the environment to replace the demo values. `AUTH_ENABLED=false` turns authentication off and gives the original open API.
+- **Not covered:** traffic is plain HTTP. Outside a local machine, put a TLS reverse proxy in front of port 8000 so tokens and passwords are encrypted in transit.
+
 ## Web console
 
-Open <http://localhost:8000/> in a browser while the stack is running. The console is a single page served by the controller. It uses the same REST API as `osc` and refreshes every 2 seconds. It shows:
+Open <http://localhost:8000/> in a browser while the stack is running and sign in (see the accounts above). The console is a single page served by the controller. It uses the same REST API as `osc` and refreshes every 2 seconds. **Each browser tab has its own session**, so two tabs signed in as `alice` and `bob` act as two separate clients. Admins see the whole page; normal users see only the upload box, their own objects and the object details. It shows:
 
 - **Cluster health:** whether the replication factor is maintained, chunk counts, and a countdown while a repair is waiting.
 - **Workers:** alive or dead, time since the last heartbeat, chunk copies and free disk.
@@ -61,6 +78,8 @@ The client container has the `osc` command. Its working directory `/work` is the
 ```bash
 alias osc='docker compose exec client osc'      # optional shortcut
 
+osc login -u admin                               # asks for the password; token kept in this client container
+osc whoami                                       # admin (admin)
 osc upload big.bin --meta owner=ashok --chunks   # upload; prints the object id and chunk locations
 osc list                                         # id, size, content type, name
 osc download <id> -o copy.bin                    # download; the client verifies the sha256
@@ -72,20 +91,37 @@ osc status                                       # workers, replication state, c
 osc events                                       # what the system detected and repaired
 osc scrub                                        # verify every stored chunk now
 osc --json <command>                             # raw JSON output
+osc logout
 ```
 
-The same operations with `curl` from the host:
+Each client container keeps its own login, so several containers can act as different users:
 
 ```bash
-curl -F file=@demo-data/big.bin -F 'metadata={"owner":"ashok"}' localhost:8000/api/v1/objects
-curl -o copy.bin localhost:8000/api/v1/objects/<id>
-curl localhost:8000/api/v1/objects/<id>/metadata
-curl -X PATCH -H 'Content-Type: application/json' -d '{"project":"cloud","owner":null}' \
-     localhost:8000/api/v1/objects/<id>/metadata
-curl -X DELETE localhost:8000/api/v1/objects/<id>
-curl 'localhost:8000/api/v1/objects?limit=20&offset=0'
-curl localhost:8000/api/v1/cluster/status
+docker compose up -d --scale client=2
+docker compose exec --index 1 client osc login -u alice
+docker compose exec --index 2 client osc login -u bob
+docker compose exec --index 1 client osc upload notes.txt     # owned by alice
+docker compose exec --index 2 client osc list                 # bob does not see it
 ```
+
+The same operations with `curl` from the host. First get a token:
+
+```bash
+TOKEN=$(curl -s -d grant_type=password -d username=admin -d password=admin123 \
+        localhost:8000/api/v1/auth/token | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+AUTH="Authorization: Bearer $TOKEN"
+
+curl -H "$AUTH" -F file=@demo-data/big.bin -F 'metadata={"owner":"ashok"}' localhost:8000/api/v1/objects
+curl -H "$AUTH" -o copy.bin localhost:8000/api/v1/objects/<id>
+curl -H "$AUTH" localhost:8000/api/v1/objects/<id>/metadata
+curl -H "$AUTH" -X PATCH -H 'Content-Type: application/json' -d '{"project":"cloud","owner":null}' \
+     localhost:8000/api/v1/objects/<id>/metadata
+curl -H "$AUTH" -X DELETE localhost:8000/api/v1/objects/<id>
+curl -H "$AUTH" 'localhost:8000/api/v1/objects?limit=20&offset=0'
+curl -H "$AUTH" localhost:8000/api/v1/cluster/status
+```
+
+In Swagger UI (<http://localhost:8000/docs>), click **Authorize** and sign in to try the endpoints.
 
 ## REST API
 
@@ -100,14 +136,24 @@ curl localhost:8000/api/v1/cluster/status
 | DELETE | `/api/v1/objects/{id}` | 204 | 404, 409 |
 | GET | `/api/v1/objects?limit=&offset=` | 200 | 400 |
 
+Every endpoint above also returns `401` without a valid bearer token. Objects owned by someone else return `404`.
+
 Every error body is JSON: `{"error": "<code>", "message": "<explanation>"}`.
 
 Metadata contains the following fields:
-- `id`, `name`, `size`, `content_type`, `checksum` (sha256), `num_chunks`, `created_at`, `modified_at`
+- `id`, `name`, `size`, `content_type`, `checksum` (sha256), `num_chunks`, `created_at`, `modified_at`, `owner`
 - `custom_metadata`: key-value pairs, with values stored as strings
 - `chunks`: each chunk's index, id, size, checksum and `replicas` (worker, state, worker status). Replicas are listed in the order a download reads them.
 
-### Cluster API (extensions used by the demo)
+### Authentication API
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| POST | `/api/v1/auth/token` | OAuth2 token endpoint, form-encoded: `grant_type=password` (`username`, `password`) or `grant_type=client_credentials` (`client_id`, `client_secret`, or HTTP Basic). Returns `{"access_token", "token_type": "bearer", "expires_in", "username", "role"}`; errors use OAuth2 codes (`invalid_grant`, `invalid_client`, `unsupported_grant_type`). |
+| GET | `/api/v1/auth/me` | the account the token belongs to |
+| GET | `/api/v1/auth/config` | whether authentication is enabled (public) |
+
+### Cluster API (extensions used by the demo; admin only)
 
 | Method | Endpoint | Purpose |
 |---|---|---|
@@ -115,7 +161,7 @@ Metadata contains the following fields:
 | GET | `/api/v1/cluster/events?limit=` | log of detected failures, corruption and repairs |
 | POST | `/api/v1/admin/scrub` | verify every chunk on every alive worker now, then repair |
 
-### Internal API (spec §6)
+### Internal API (spec §6; requires the `X-Internal-Token` shared secret)
 
 | Method | Endpoint | Served by | Purpose |
 |---|---|---|---|
@@ -164,6 +210,7 @@ Metadata contains the following fields:
 | Metadata | `osc upload big.bin --meta owner=ashok`, then `osc meta <id>`, `osc set-meta <id> project=cloud`, `osc meta <id>` (same chunk ids) |
 | Worker failure | `osc status`, then `docker stop worker2`, then `osc status` (NOT MAINTAINED), `osc download <id>`, about 15 s later `osc status` (MAINTAINED), then `docker start worker2`, `osc status`, `osc events` |
 | Data integrity | `scripts/corrupt_chunk.sh <id> 0 0` (copy read first), then `osc download <id>` (still correct) and `osc events`. Also `scripts/corrupt_chunk.sh <id> 1 1` (the other copy), then `osc scrub` |
+| Security and multiple clients (extra) | `docker compose up -d --scale client=2`, log client 1 in as `alice` and client 2 as `bob`; alice uploads, bob's `osc list` is empty and `osc meta <alice's id>` is 404; bob's `osc status` is 403; `curl localhost:8000/api/v1/objects` without a token is 401 |
 
 `scripts/corrupt_chunk.sh <object_id> [chunk] [copy]` overwrites bytes of one chunk file inside a worker container. It leaves the stored checksum unchanged, which is how real silent disk corruption looks.
 
@@ -180,20 +227,26 @@ These are set in `docker-compose.yml`. Chunk size and replication factor are fix
 | `REPAIR_DELAY` | 15 | seconds a dead worker gets to return before its chunks are re-replicated |
 | `MAINTENANCE_TICK` | 2 | seconds between maintenance passes |
 | `SCRUB_INTERVAL` | 60 | seconds between full integrity scrubs |
+| `AUTH_ENABLED` | true | require OAuth2/JWT bearer tokens on `/api/v1` |
+| `AUTH_USERS` | demo accounts | `name:password:role,...` (role `admin` or `user`) |
+| `JWT_SECRET` | generated | token signing key; if empty, a random key is created and kept on the controller volume |
+| `JWT_TTL_MINUTES` | 60 | access-token lifetime |
+| `INTERNAL_TOKEN` | demo value | shared secret between the controller and the workers |
 
 ## Tests
 
 ```bash
-python3 -m pytest tests/test_chunking.py tests/test_placement.py   # unit tests, no Docker needed
+python3 -m pytest tests/test_chunking.py tests/test_placement.py tests/test_security.py   # unit tests, no Docker needed
 python3 -m pytest tests/test_e2e.py -v                             # against the running stack (needs httpx)
 ```
 
-The end-to-end tests stop and start worker containers and corrupt chunk files, just as the demo does. They are skipped automatically if the controller is not reachable on `localhost:8000`.
+The end-to-end tests sign in as `admin`, stop and start worker containers and corrupt chunk files, just as the demo does. They also check authentication: missing, forged and tampered tokens, both OAuth2 grants, ownership between `alice` and `bob`, admin-only endpoints and the internal shared secret. They are skipped automatically if the controller is not reachable on `localhost:8000`.
 
 ## Project layout
 
 ```
-controller/app/   main.py (app, lifespan), api_public.py (objects API), api_cluster.py (status/events/scrub),
+controller/app/   main.py (app, lifespan), auth.py (OAuth2 token endpoint, guards), security.py (JWT, bcrypt),
+                  api_public.py (objects API), api_cluster.py (status/events/scrub),
                   api_internal.py (register/heartbeat), maintenance.py (liveness, reconcile, repair, trim, scrub),
                   ops.py (shared read/delete logic), db.py (SQLite), chunking.py, placement.py, workers.py, config.py,
                   static/index.html (web console)
@@ -206,6 +259,8 @@ docs/             SPEC.md (requirements), DESIGN.md (design)
 
 ## Troubleshooting
 
+- **`osc` says "not logged in":** run `docker compose exec client osc login -u admin`. Each client container keeps its own login (in `/tmp`), so a recreated container needs a new login.
+- **The console keeps asking to sign in:** tokens last 60 minutes, and each tab has its own session.
 - **`osc` says the controller is unreachable:** run `docker compose ps`. The controller must be healthy before the workers and client start.
 - **A worker shows `dead` but its container is running:** it registers again on its next heartbeat. Check `docker compose logs workerN`.
 - **Start from a clean slate:** run `docker compose down -v && docker compose up -d --build`.

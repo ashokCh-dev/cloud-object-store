@@ -6,6 +6,8 @@ from typing import Literal
 
 import httpx
 
+from . import config
+
 log = logging.getLogger("controller.workers")
 
 _client: httpx.AsyncClient | None = None
@@ -14,6 +16,8 @@ _client: httpx.AsyncClient | None = None
 async def start() -> None:
     global _client
     _client = httpx.AsyncClient(
+        # Workers reject /internal requests without the shared secret.
+        headers={"X-Internal-Token": config.INTERNAL_TOKEN} if config.INTERNAL_TOKEN else None,
         timeout=httpx.Timeout(10.0, connect=2.0),
         limits=httpx.Limits(max_connections=64, max_keepalive_connections=16),
     )

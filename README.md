@@ -37,8 +37,22 @@ scripts/demo.sh --pause               # same, but wait for Enter between section
 | Stop, keeping all data | `docker compose down` |
 | Stop and **delete all data** | `docker compose down -v` |
 | Logs | `docker compose logs -f controller` (or `worker2`, ...) |
+| Web console | <http://localhost:8000/> |
 | API docs (Swagger UI) | <http://localhost:8000/docs> |
 | More clients | `docker compose up -d --scale client=2` |
+
+## Web console
+
+Open <http://localhost:8000/> in a browser while the stack is running. The console is a single page served by the controller. It uses the same REST API as `osc` and refreshes every 2 seconds. It shows:
+
+- **Cluster health:** whether the replication factor is maintained, chunk counts, and a countdown while a repair is waiting.
+- **Workers:** alive or dead, time since the last heartbeat, chunk copies and free disk.
+- **Objects:** upload (with custom metadata), select, download and delete.
+- **Object details:** system metadata, custom metadata that you can add to or remove (without re-uploading), and a chunk map showing which workers hold each chunk's two copies. Copies are marked intact, corrupt or offline, in the order a download reads them.
+- **Event log:** failures, corruption and repairs as the system detects and handles them.
+- **Run integrity scrub:** verifies every stored chunk now, the same as `osc scrub`.
+
+Stopping workers and corrupting data are left to the terminal (`docker stop worker2`, `scripts/corrupt_chunk.sh`), so the console shows the system's reaction live.
 
 ## Using the client (`osc`)
 
@@ -181,7 +195,8 @@ The end-to-end tests stop and start worker containers and corrupt chunk files, j
 ```
 controller/app/   main.py (app, lifespan), api_public.py (objects API), api_cluster.py (status/events/scrub),
                   api_internal.py (register/heartbeat), maintenance.py (liveness, reconcile, repair, trim, scrub),
-                  ops.py (shared read/delete logic), db.py (SQLite), chunking.py, placement.py, workers.py, config.py
+                  ops.py (shared read/delete logic), db.py (SQLite), chunking.py, placement.py, workers.py, config.py,
+                  static/index.html (web console)
 worker/app/       main.py (chunk API), store.py (atomic chunk files + checksums), heartbeat.py
 client/osc.py     command-line client
 scripts/          demo.sh, corrupt_chunk.sh, make_test_files.sh

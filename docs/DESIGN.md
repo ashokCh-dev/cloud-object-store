@@ -149,6 +149,12 @@ Because it uses the actual hashes rather than the worker's stored checksums, rec
 | Controller restart | Metadata persists on its volume. Workers keep sending heartbeats, and every known worker is reconciled once on startup. Unfinished uploads and deletes are cleaned up. |
 | Full `docker compose down` / `up` | All objects persist on named volumes. |
 
+## Web console
+
+The controller serves a single static page at `GET /` (`controller/app/static/index.html`). It is plain HTML, CSS and JavaScript, with no build step and no extra dependencies. It adds no new server logic: it polls the status, objects, metadata and events endpoints every 2 s, and uploads, edits metadata and deletes through the same public API as `osc`. Its chunk map shows each chunk's copies per worker in read order, marked intact, corrupt or offline, so failure and corruption handling can be watched as it happens. Its successful read-only polling requests are left out of the controller's access log.
+
+Stopping workers and corrupting data are deliberately not buttons: the spec asks for `docker stop worker2`, and `scripts/corrupt_chunk.sh` damages files directly on the worker. The console only shows how the system reacts.
+
 ## Verification
 
 - `tests/test_chunking.py` and `tests/test_placement.py`: unit tests for exact 1 MB chunking (including 0-byte files and short reads), distinct and balanced placement, pair variety and read order.

@@ -1,0 +1,668 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Object Store Console</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='5' width='26' height='6' rx='2' fill='%232563eb'/%3E%3Crect x='3' y='13' width='26' height='6' rx='2' fill='%232563eb' opacity='.7'/%3E%3Crect x='3' y='21' width='26' height='6' rx='2' fill='%232563eb' opacity='.45'/%3E%3C/svg%3E">
+<style>
+:root {
+  --bg: #f5f6f8; --panel: #ffffff; --panel-2: #f9fafb; --border: #e2e5e9; --text: #1a1d21; --muted: #667085;
+  --accent: #2563eb; --accent-text: #ffffff; --accent-soft: #e8efff;
+  --ok: #15803d; --ok-bg: #e7f6ec; --bad: #c62828; --bad-bg: #fdecec; --warn: #b45309; --warn-bg: #fdf3e3;
+  --idle: #98a2b3; --idle-bg: #eef0f3;
+  --shadow: 0 1px 2px rgba(16, 24, 40, .05);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0e1115; --panel: #161a20; --panel-2: #1b2028; --border: #2a3039; --text: #e5e7eb; --muted: #9aa3af;
+    --accent: #5b8def; --accent-text: #0e1115; --accent-soft: #1b2a44;
+    --ok: #4ade80; --ok-bg: #12261a; --bad: #f87171; --bad-bg: #2d1416; --warn: #fbbf24; --warn-bg: #2b2210;
+    --idle: #6b7280; --idle-bg: #20252d;
+    --shadow: none;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--bg); color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+button, input, textarea { font: inherit; color: inherit; }
+.mono { font-family: var(--mono); font-size: 12.5px; }
+.muted { color: var(--muted); }
+
+/* ---- header ---- */
+header {
+  position: sticky; top: 0; z-index: 5; background: var(--panel); border-bottom: 1px solid var(--border);
+}
+.bar { max-width: 1400px; margin: 0 auto; padding: 12px 24px; display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.brand { display: flex; align-items: center; gap: 10px; }
+.brand h1 { font-size: 16px; margin: 0; font-weight: 650; letter-spacing: -.01em; }
+.brand .sub { font-size: 12.5px; color: var(--muted); }
+.spacer { flex: 1; }
+.live { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); }
+.live .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+.live.off .dot { background: var(--bad); }
+.pill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+  font-size: 12.5px; font-weight: 600; white-space: nowrap;
+}
+.pill.ok { background: var(--ok-bg); color: var(--ok); }
+.pill.bad { background: var(--bad-bg); color: var(--bad); }
+.pill.warn { background: var(--warn-bg); color: var(--warn); }
+
+main { max-width: 1400px; margin: 0 auto; padding: 20px 24px 40px; display: grid; gap: 20px; }
+
+/* ---- banner ---- */
+.banner { display: none; padding: 10px 14px; border-radius: 8px; border: 1px solid; font-weight: 500; }
+.banner.show { display: block; }
+.banner.bad { background: var(--bad-bg); color: var(--bad); border-color: color-mix(in srgb, var(--bad) 30%, transparent); }
+.banner.warn { background: var(--warn-bg); color: var(--warn); border-color: color-mix(in srgb, var(--warn) 30%, transparent); }
+
+/* ---- panels ---- */
+.panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); min-width: 0; }
+.panel > .head { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+.panel > .head h2 { font-size: 13.5px; margin: 0; font-weight: 650; }
+.panel > .head .count { color: var(--muted); font-size: 12.5px; }
+.panel > .body { padding: 16px; }
+.panel > .body.flush { padding: 0; }
+
+/* ---- stats ---- */
+.stats { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; }
+.stat { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; box-shadow: var(--shadow); }
+.stat .label { font-size: 12px; color: var(--muted); }
+.stat .value { font-size: 22px; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.stat.bad .value { color: var(--bad); }
+.stat.warn .value { color: var(--warn); }
+.stat.ok .value { color: var(--ok); }
+
+/* ---- workers ---- */
+.workers { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.worker { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; background: var(--panel); box-shadow: var(--shadow); border-left: 4px solid var(--ok); }
+.worker.dead { border-left-color: var(--bad); background: color-mix(in srgb, var(--bad-bg) 55%, var(--panel)); }
+.worker .top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.worker .name { font-weight: 650; font-size: 14.5px; }
+.worker dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; font-size: 12.5px; }
+.worker dt { color: var(--muted); }
+.worker dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+
+/* ---- layout ---- */
+.cols { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 20px; align-items: start; }
+.stack { display: grid; gap: 20px; min-width: 0; }
+
+/* ---- buttons / inputs ---- */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 32px; padding: 0 12px;
+  border-radius: 7px; border: 1px solid var(--border); background: var(--panel); cursor: pointer;
+  font-size: 13px; font-weight: 550; text-decoration: none; color: var(--text); white-space: nowrap;
+}
+.btn:hover { background: var(--panel-2); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.btn.primary:hover { filter: brightness(1.07); }
+.btn.danger { color: var(--bad); }
+.btn.danger:hover { background: var(--bad-bg); }
+.btn.sm { height: 26px; padding: 0 9px; font-size: 12px; }
+.btn:disabled { opacity: .55; cursor: default; }
+.input, textarea.input {
+  width: 100%; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); padding: 6px 10px; height: 32px;
+}
+textarea.input { height: auto; min-height: 58px; resize: vertical; font-family: var(--mono); font-size: 12.5px; }
+.input:focus, .btn:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent); outline-offset: 1px; }
+
+/* ---- upload ---- */
+.drop {
+  display: block; border: 1.5px dashed var(--border); border-radius: 9px; padding: 16px; text-align: center; cursor: pointer;
+  background: var(--panel-2); transition: border-color .15s, background .15s;
+}
+.drop:hover, .drop.over { border-color: var(--accent); background: var(--accent-soft); }
+.drop strong { color: var(--accent); }
+.drop .file { margin-top: 4px; font-size: 12.5px; color: var(--muted); }
+.form-row { display: grid; gap: 6px; margin-top: 12px; }
+.form-row label { font-size: 12px; font-weight: 600; color: var(--muted); }
+.upload-actions { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+.progress { flex: 1; height: 6px; border-radius: 3px; background: var(--idle-bg); overflow: hidden; visibility: hidden; }
+.progress.show { visibility: visible; }
+.progress > div { height: 100%; width: 0; background: var(--accent); transition: width .1s; }
+
+/* ---- tables ---- */
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--panel-2); }
+td { padding: 9px 16px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+tr:last-child td { border-bottom: 0; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.objects tbody tr { cursor: pointer; }
+.objects tbody tr:hover { background: var(--panel-2); }
+.objects tbody tr.sel { background: var(--accent-soft); }
+.objects .oname { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+.objects .otype { font-size: 12.5px; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.objects .oid { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+.table-wrap { overflow-x: auto; }
+.empty { padding: 28px 16px; text-align: center; color: var(--muted); }
+
+/* ---- details ---- */
+.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 24px; }
+.field .k { font-size: 12px; color: var(--muted); }
+.field .v { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.field.wide { grid-column: 1 / -1; }
+.section-title { font-size: 12px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 20px 0 8px; }
+.kv { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.kv td { padding: 7px 12px; }
+.kv td.key { font-family: var(--mono); font-size: 12.5px; width: 35%; color: var(--muted); }
+.kv td.act { width: 1%; text-align: right; }
+.kv-add { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; margin-top: 8px; }
+
+/* ---- chunk map ---- */
+.map th.w, .map td.w { text-align: center; }
+.map td { padding: 6px 12px; }
+.map th { padding: 8px 12px; }
+.cell { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: 74px; height: 24px; padding: 0 8px; border-radius: 6px; font-size: 11.5px; font-weight: 600; }
+.cell.ok { background: var(--ok-bg); color: var(--ok); }
+.cell.corrupt { background: var(--bad-bg); color: var(--bad); }
+.cell.offline { background: var(--idle-bg); color: var(--idle); text-decoration: line-through; }
+.cell.none { color: var(--border); font-weight: 400; }
+.cell .ord { font-weight: 500; opacity: .75; }
+.avail { font-weight: 650; font-variant-numeric: tabular-nums; }
+.avail.ok { color: var(--ok); } .avail.warn { color: var(--warn); } .avail.bad { color: var(--bad); }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 10px; font-size: 12px; color: var(--muted); align-items: center; }
+.legend .cell { min-width: 0; }
+
+/* ---- events ---- */
+.events { max-height: 420px; overflow-y: auto; }
+.event { display: grid; grid-template-columns: 70px 170px 1fr; gap: 12px; padding: 8px 16px; border-bottom: 1px solid var(--border); font-size: 12.5px; align-items: baseline; }
+.event:last-child { border-bottom: 0; }
+.event .ts { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+.tag { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--idle-bg); color: var(--muted); white-space: nowrap; }
+.tag.good { background: var(--ok-bg); color: var(--ok); }
+.tag.bad { background: var(--bad-bg); color: var(--bad); }
+.tag.warn { background: var(--warn-bg); color: var(--warn); }
+.tag.info { background: var(--accent-soft); color: var(--accent); }
+
+/* ---- toast ---- */
+#toasts { position: fixed; right: 20px; bottom: 20px; display: grid; gap: 8px; z-index: 20; max-width: min(420px, calc(100vw - 32px)); }
+.toast { padding: 10px 14px; border-radius: 8px; background: var(--text); color: var(--bg); font-size: 13px; box-shadow: 0 6px 20px rgba(0,0,0,.18); }
+.toast.err { background: var(--bad); color: #fff; }
+
+footer { max-width: 1400px; margin: 0 auto; padding: 0 24px 28px; font-size: 12px; color: var(--muted); }
+footer a { color: var(--accent); }
+
+@media (max-width: 1150px) {
+  .cols { grid-template-columns: 1fr; }
+  .stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 720px) {
+  .bar, main, footer { padding-left: 16px; padding-right: 16px; }
+  .workers { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fields { grid-template-columns: 1fr; }
+  .event { grid-template-columns: 1fr; gap: 2px; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div class="brand">
+      <svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="5" width="26" height="6" rx="2" fill="var(--accent)"/><rect x="3" y="13" width="26" height="6" rx="2" fill="var(--accent)" opacity=".7"/><rect x="3" y="21" width="26" height="6" rx="2" fill="var(--accent)" opacity=".45"/></svg>
+      <div>
+        <h1>Mini Distributed Object Store</h1>
+        <div class="sub" id="topology">Controller console</div>
+      </div>
+    </div>
+    <div class="spacer"></div>
+    <span class="pill ok" id="health">Loading…</span>
+    <button class="btn" id="scrubBtn" title="Re-hash every stored chunk on every alive worker, then repair">Run integrity scrub</button>
+    <div class="live" id="live"><span class="dot"></span><span id="updated">connecting…</span></div>
+  </div>
+</header>
+
+<main>
+  <div class="banner" id="banner"></div>
+
+  <section class="stats" aria-label="Summary">
+    <div class="stat"><div class="label">Objects</div><div class="value" id="sObjects">–</div></div>
+    <div class="stat"><div class="label">Chunks</div><div class="value" id="sChunks">–</div></div>
+    <div class="stat" id="sHealthyBox"><div class="label">Fully replicated</div><div class="value" id="sHealthy">–</div></div>
+    <div class="stat" id="sUnderBox"><div class="label">Under-replicated</div><div class="value" id="sUnder">–</div></div>
+    <div class="stat" id="sUnavailBox"><div class="label">Unavailable</div><div class="value" id="sUnavail">–</div></div>
+    <div class="stat" id="sCorruptBox"><div class="label">Corrupt copies</div><div class="value" id="sCorrupt">–</div></div>
+  </section>
+
+  <section class="workers" id="workers" aria-label="Workers"></section>
+
+  <div class="cols">
+    <div class="stack">
+      <section class="panel">
+        <div class="head"><h2>Upload object</h2></div>
+        <div class="body">
+          <label class="drop" id="drop">
+            <input type="file" id="fileInput" hidden>
+            <div><strong>Choose a file</strong> or drag it here</div>
+            <div class="file" id="fileName">Any type of file. It is split into 1 MB chunks, each stored on 2 workers.</div>
+          </label>
+          <div class="form-row">
+            <label for="metaInput">Custom metadata (optional, one key=value per line)</label>
+            <textarea class="input" id="metaInput" placeholder="owner=ashok&#10;project=cloud"></textarea>
+          </div>
+          <div class="upload-actions">
+            <button class="btn primary" id="uploadBtn" disabled>Upload</button>
+            <div class="progress" id="progress"><div></div></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="head"><h2>Objects</h2><span class="count" id="objCount"></span></div>
+        <div class="body flush table-wrap">
+          <table class="objects">
+            <thead><tr><th>Name</th><th class="num">Size</th><th>Type</th><th class="num">Created</th></tr></thead>
+            <tbody id="objects"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <div class="stack">
+      <section class="panel" id="details">
+        <div class="head">
+          <h2 id="dTitle">Object details</h2>
+          <div class="spacer"></div>
+          <a class="btn sm" id="dDownload" hidden>Download</a>
+          <button class="btn sm danger" id="dDelete" hidden>Delete</button>
+        </div>
+        <div class="body">
+          <div class="empty" id="dEmpty">Select an object to see its metadata and where its chunks are stored.</div>
+          <div id="dBody" hidden>
+            <div class="fields" id="dFields"></div>
+
+            <div class="section-title">Custom metadata</div>
+            <div class="kv"><table><tbody id="dMeta"></tbody></table></div>
+            <form class="kv-add" id="metaForm" autocomplete="off">
+              <input class="input" id="mKey" placeholder="key" required>
+              <input class="input" id="mVal" placeholder="value">
+              <button class="btn" type="submit">Set</button>
+            </form>
+
+            <div class="section-title">Chunk placement</div>
+            <div class="kv table-wrap"><table class="map"><thead id="mapHead"></thead><tbody id="mapBody"></tbody></table></div>
+            <div class="legend">
+              <span><span class="cell ok">copy <span class="ord">1st</span></span> intact copy (read order)</span>
+              <span><span class="cell corrupt">corrupt</span> failed checksum</span>
+              <span><span class="cell offline">offline</span> worker down</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="head"><h2>Event log</h2><span class="count">what the system detected and repaired</span></div>
+        <div class="body flush events" id="events"></div>
+      </section>
+    </div>
+  </div>
+</main>
+
+<footer>
+  The console uses the same REST API as the <span class="mono">osc</span> client. Full API reference: <a href="/docs">/docs</a>.
+</footer>
+
+<div id="toasts"></div>
+
+<script>
+"use strict";
+const API = "/api/v1";
+const POLL_MS = 2000;
+const $ = (id) => document.getElementById(id);
+const state = { workers: [], selected: null, last: {} };
+
+// ---------- helpers ----------
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function fmtBytes(n) {
+  if (n == null) return "–";
+  if (n < 1024) return n + " B";
+  const u = ["KB", "MB", "GB", "TB"];
+  let i = -1;
+  do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
+  return (n >= 100 ? n.toFixed(0) : n >= 10 ? n.toFixed(1) : n.toFixed(2)).replace(/\.?0+$/, "") + " " + u[i];
+}
+const fmtTime = (iso) => iso ? new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }) : "–";
+const fmtDate = (iso) => iso ? new Date(iso).toLocaleString([], { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }) : "–";
+function fmtShortDate(iso) {
+  const d = new Date(iso);
+  return d.toDateString() === new Date().toDateString() ? fmtTime(iso) : d.toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
+// Render only when the data changed, so hover and focus are not disturbed every poll.
+function changed(key, data) {
+  const s = JSON.stringify(data);
+  if (state.last[key] === s) return false;
+  state.last[key] = s;
+  return true;
+}
+
+async function api(path, opts = {}) {
+  const r = await fetch(API + path, opts);
+  if (r.status === 204) return null;
+  const text = await r.text();
+  let body;
+  try { body = text ? JSON.parse(text) : null; } catch { body = { message: text }; }
+  if (!r.ok) {
+    const e = new Error((body && body.message) || r.statusText);
+    e.status = r.status;
+    throw e;
+  }
+  return body;
+}
+
+function toast(msg, isErr = false) {
+  const el = document.createElement("div");
+  el.className = "toast" + (isErr ? " err" : "");
+  el.textContent = msg;
+  $("toasts").appendChild(el);
+  setTimeout(() => el.remove(), isErr ? 6000 : 3500);
+}
+
+// ---------- cluster status ----------
+function renderStatus(s) {
+  state.workers = s.workers.map((w) => w.id).sort();
+  $("topology").textContent = `1 controller · ${s.workers_total} workers (${s.workers_alive} alive) · replication factor ${s.replication_factor} · 1 MB chunks`;
+
+  const c = s.chunks;
+  const h = $("health");
+  if (c.unavailable > 0) { h.className = "pill bad"; h.textContent = "Data unavailable"; }
+  else if (!s.replication_factor_maintained) { h.className = "pill warn"; h.textContent = "Replication factor NOT maintained"; }
+  else { h.className = "pill ok"; h.textContent = "Replication factor maintained"; }
+
+  const b = $("banner");
+  const msgs = [];
+  if (c.unavailable > 0) msgs.push(`${c.unavailable} chunk(s) have no intact copy on an alive worker. Downloads of their objects return 503 until a worker holding them returns.`);
+  if (c.under_replicated > 0) {
+    msgs.push(`${c.under_replicated} chunk(s) have only one available copy.` +
+      (s.repair_starts_in_seconds > 0 ? ` Re-replication starts in ${Math.ceil(s.repair_starts_in_seconds)} s unless the worker returns.` : " Re-replicating now."));
+  }
+  if (s.workers_alive < s.replication_factor) msgs.push(`Only ${s.workers_alive} worker(s) alive: uploads are rejected with 503.`);
+  b.className = "banner" + (msgs.length ? " show " + (c.unavailable > 0 ? "bad" : "warn") : "");
+  b.textContent = msgs.join(" ");
+
+  $("sObjects").textContent = s.objects;
+  $("sChunks").textContent = c.total;
+  $("sHealthy").textContent = c.healthy;
+  $("sUnder").textContent = c.under_replicated;
+  $("sUnavail").textContent = c.unavailable;
+  $("sCorrupt").textContent = s.corrupt_replicas;
+  $("sHealthyBox").className = "stat" + (c.total && c.healthy === c.total ? " ok" : "");
+  $("sUnderBox").className = "stat" + (c.under_replicated ? " warn" : "");
+  $("sUnavailBox").className = "stat" + (c.unavailable ? " bad" : "");
+  $("sCorruptBox").className = "stat" + (s.corrupt_replicas ? " bad" : "");
+
+  $("workers").innerHTML = s.workers.map((w) => {
+    const alive = w.status === "alive";
+    const hb = w.seconds_since_heartbeat;
+    return `<div class="worker ${alive ? "" : "dead"}">
+      <div class="top"><span class="name">${esc(w.id)}</span><span class="pill ${alive ? "ok" : "bad"}">${alive ? "Alive" : "Dead"}</span></div>
+      <dl>
+        <dt>Last heartbeat</dt><dd>${hb < 1 ? "just now" : hb.toFixed(0) + " s ago"}</dd>
+        <dt>Chunk copies</dt><dd>${w.chunk_copies}</dd>
+        <dt>Disk free</dt><dd>${fmtBytes(w.disk_free_bytes)}</dd>
+      </dl></div>`;
+  }).join("") || `<div class="empty">No workers have registered yet.</div>`;
+}
+
+// ---------- objects ----------
+function renderObjects(list) {
+  $("objCount").textContent = list.total === 1 ? "1 object" : `${list.total} objects`;
+  if (!changed("objects", [list.objects, state.selected])) return;
+  $("objects").innerHTML = list.objects.map((o) => `
+    <tr data-id="${esc(o.id)}" class="${o.id === state.selected ? "sel" : ""}">
+      <td><div class="oname" title="${esc(o.name)}">${esc(o.name)}</div><div class="oid">${esc(o.id)}</div></td>
+      <td class="num">${fmtBytes(o.size)}</td>
+      <td class="muted"><div class="otype" title="${esc(o.content_type)}">${esc(o.content_type)}</div></td>
+      <td class="num muted" title="${esc(fmtDate(o.created_at))}">${esc(fmtShortDate(o.created_at))}</td>
+    </tr>`).join("") || `<tr><td colspan="4" class="empty">No objects yet. Upload one above.</td></tr>`;
+}
+
+$("objects").addEventListener("click", (e) => {
+  const tr = e.target.closest("tr[data-id]");
+  if (tr) select(tr.dataset.id);
+});
+
+async function select(id) {
+  state.selected = id;
+  state.last.objects = null;
+  state.last.meta = null;
+  await loadDetails();
+  refresh();
+}
+
+function clearSelection() {
+  state.selected = null;
+  state.last.meta = null;
+  $("dBody").hidden = true;
+  $("dEmpty").hidden = false;
+  $("dDownload").hidden = $("dDelete").hidden = true;
+  $("dTitle").textContent = "Object details";
+}
+
+// ---------- details ----------
+async function loadDetails() {
+  const id = state.selected;
+  if (!id) return;
+  try {
+    const m = await api(`/objects/${encodeURIComponent(id)}/metadata`);
+    if (id === state.selected) renderDetails(m);
+  } catch (e) {
+    if (e.status === 404 || e.status === 409) clearSelection();
+    else if (e.status) toast(e.message, true);
+  }
+}
+
+function renderDetails(m) {
+  if (!changed("meta", [m, state.workers])) return;
+  $("dEmpty").hidden = true;
+  $("dBody").hidden = false;
+  $("dTitle").textContent = m.name;
+  const dl = $("dDownload");
+  dl.hidden = $("dDelete").hidden = false;
+  dl.href = `${API}/objects/${encodeURIComponent(m.id)}`;
+  dl.setAttribute("download", m.name);
+
+  const field = (k, v, cls = "", title = "") => `<div class="field ${cls}"><div class="k">${k}</div><div class="v" title="${esc(title || v)}">${v}</div></div>`;
+  $("dFields").innerHTML =
+    field("Object ID", `<span class="mono">${esc(m.id)}</span>`, "wide", m.id) +
+    field("Size", `${fmtBytes(m.size)} <span class="muted">(${m.size.toLocaleString()} bytes)</span>`, "", m.size + " bytes") +
+    field("Content type", esc(m.content_type)) +
+    field("Chunks", `${m.num_chunks} × up to ${fmtBytes(m.chunk_size)}`) +
+    field("Checksum (SHA-256)", `<span class="mono">${esc(m.checksum)}</span>`, "", m.checksum) +
+    field("Created", esc(fmtDate(m.created_at))) +
+    field("Last modified", esc(fmtDate(m.modified_at)));
+
+  const meta = Object.entries(m.custom_metadata);
+  $("dMeta").innerHTML = meta.map(([k, v]) => `
+    <tr><td class="key">${esc(k)}</td><td>${esc(v)}</td>
+    <td class="act"><button class="btn sm danger" data-remove="${esc(k)}" title="Remove this key">Remove</button></td></tr>`).join("")
+    || `<tr><td class="muted" colspan="3">No custom metadata.</td></tr>`;
+
+  const workers = state.workers;
+  $("mapHead").innerHTML = `<tr><th>Chunk</th><th class="num">Size</th>${workers.map((w) => `<th class="w">${esc(w)}</th>`).join("")}<th class="num">Available</th></tr>`;
+  $("mapBody").innerHTML = m.chunks.map((c) => {
+    let available = 0, order = 0;
+    const byWorker = {};
+    for (const r of c.replicas) {
+      const usable = r.state === "ok" && r.worker_status === "alive";
+      if (usable) { available++; order++; }
+      byWorker[r.worker_id] = { ...r, usable, order: usable ? order : 0 };
+    }
+    const cells = workers.map((w) => {
+      const r = byWorker[w];
+      if (!r) return `<td class="w"><span class="cell none">·</span></td>`;
+      if (r.state === "corrupt") return `<td class="w"><span class="cell corrupt">corrupt</span></td>`;
+      if (r.worker_status !== "alive") return `<td class="w"><span class="cell offline">offline</span></td>`;
+      return `<td class="w"><span class="cell ok" title="Read ${r.order === 1 ? "first" : "if the first copy fails"}">copy <span class="ord">${r.order === 1 ? "1st" : r.order === 2 ? "2nd" : r.order + "th"}</span></span></td>`;
+    }).join("");
+    const cls = available >= 2 ? "ok" : available === 1 ? "warn" : "bad";
+    return `<tr><td class="mono" title="${esc(c.id)}">#${c.index}</td><td class="num muted">${fmtBytes(c.size)}</td>${cells}<td class="num"><span class="avail ${cls}">${available}/2</span></td></tr>`;
+  }).join("") || `<tr><td class="muted" colspan="${workers.length + 3}">Empty object: no chunks.</td></tr>`;
+}
+
+async function patchMeta(body, okMsg) {
+  try {
+    await api(`/objects/${encodeURIComponent(state.selected)}/metadata`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    toast(okMsg);
+    state.last.meta = null;
+    await loadDetails();
+  } catch (e) { toast(e.message, true); }
+}
+
+$("metaForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const k = $("mKey").value.trim();
+  if (!k) return;
+  patchMeta({ [k]: $("mVal").value }, `Metadata "${k}" saved. The object data was not re-uploaded.`);
+  $("mKey").value = $("mVal").value = "";
+  $("mKey").focus();
+});
+
+$("dMeta").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-remove]");
+  if (btn) patchMeta({ [btn.dataset.remove]: null }, `Metadata "${btn.dataset.remove}" removed.`);
+});
+
+$("dDelete").addEventListener("click", async () => {
+  const id = state.selected;
+  const name = $("dTitle").textContent;
+  if (!id || !confirm(`Delete "${name}" and all its stored chunks?`)) return;
+  try {
+    await api(`/objects/${encodeURIComponent(id)}`, { method: "DELETE" });
+    toast(`Deleted "${name}".`);
+    clearSelection();
+    refresh();
+  } catch (e) { toast(e.message, true); }
+});
+
+// ---------- events ----------
+const EVENT_CLASS = {
+  worker_dead: "bad", corruption_detected: "bad", data_lost: "bad", replication_lost: "bad", download_failed: "bad", replica_missing: "bad",
+  repair_scheduled: "warn", replication_degraded: "warn", worker_reregistered: "warn",
+  re_replicated: "good", corrupt_copy_removed: "good", worker_returned: "good", worker_registered: "good",
+  worker_reconciled: "good", scrub_completed: "good", trimmed: "good",
+  object_uploaded: "info", object_deleted: "info",
+};
+
+function renderEvents(events) {
+  if (!changed("events", events)) return;
+  $("events").innerHTML = events.map((ev) => `
+    <div class="event">
+      <span class="ts" title="${esc(fmtDate(ev.ts))}">${esc(fmtTime(ev.ts))}</span>
+      <span><span class="tag ${EVENT_CLASS[ev.type] || ""}">${esc(ev.type.replace(/_/g, " "))}</span></span>
+      <span>${esc(ev.message)}</span>
+    </div>`).join("") || `<div class="empty">No events yet.</div>`;
+}
+
+// ---------- upload ----------
+let chosenFile = null;
+function chooseFile(f) {
+  chosenFile = f || null;
+  $("fileName").textContent = f ? `${f.name} · ${fmtBytes(f.size)} · ${Math.max(1, Math.ceil(f.size / 1048576))} chunk(s)` : "No file selected.";
+  $("uploadBtn").disabled = !f;
+}
+$("fileInput").addEventListener("change", (e) => chooseFile(e.target.files[0]));
+const drop = $("drop");
+["dragenter", "dragover"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", (e) => chooseFile(e.dataTransfer.files[0]));
+
+function parseMeta(text) {
+  const out = {};
+  for (const [i, raw] of text.split("\n").entries()) {
+    const line = raw.trim();
+    if (!line) continue;
+    const eq = line.indexOf("=");
+    if (eq < 1) throw new Error(`Metadata line ${i + 1} must look like key=value`);
+    out[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+  }
+  return out;
+}
+
+function uploadFile(file, meta) {
+  return new Promise((resolve, reject) => {
+    const fd = new FormData();
+    fd.append("file", file, file.name);
+    if (Object.keys(meta).length) fd.append("metadata", JSON.stringify(meta));
+    const x = new XMLHttpRequest();
+    x.open("POST", API + "/objects");
+    x.upload.onprogress = (e) => { if (e.lengthComputable) $("progress").firstElementChild.style.width = (100 * e.loaded / e.total) + "%"; };
+    x.onload = () => {
+      let b = {};
+      try { b = JSON.parse(x.responseText); } catch {}
+      x.status === 201 ? resolve(b) : reject(new Error(b.message || `Upload failed (HTTP ${x.status})`));
+    };
+    x.onerror = () => reject(new Error("Network error: is the controller running?"));
+    x.send(fd);
+  });
+}
+
+$("uploadBtn").addEventListener("click", async () => {
+  if (!chosenFile) return;
+  let meta;
+  try { meta = parseMeta($("metaInput").value); } catch (e) { toast(e.message, true); return; }
+  const btn = $("uploadBtn"), prog = $("progress");
+  btn.disabled = true; btn.textContent = "Uploading…";
+  prog.classList.add("show"); prog.firstElementChild.style.width = "0";
+  try {
+    const obj = await uploadFile(chosenFile, meta);
+    toast(`Uploaded "${obj.name}": ${obj.num_chunks} chunk(s), 2 copies each.`);
+    $("fileInput").value = ""; $("metaInput").value = "";
+    chooseFile(null);
+    $("fileName").textContent = "Any type of file. It is split into 1 MB chunks, each stored on 2 workers.";
+    await select(obj.id);
+  } catch (e) {
+    toast(e.message, true);
+    btn.disabled = false;
+  } finally {
+    btn.textContent = "Upload";
+    prog.classList.remove("show");
+  }
+});
+
+// ---------- scrub ----------
+$("scrubBtn").addEventListener("click", async () => {
+  const btn = $("scrubBtn");
+  btn.disabled = true; btn.textContent = "Scrubbing…";
+  try {
+    const r = await api("/admin/scrub", { method: "POST" });
+    const checked = r.workers.reduce((n, w) => n + (w.chunks_on_worker || 0), 0);
+    const corrupt = r.workers.reduce((n, w) => n + (w.corrupt || 0), 0);
+    toast(`Scrub finished in ${r.seconds}s: ${checked} chunk copies checked, ${corrupt} corrupt, ${r.repair.copies_created} copies re-created.`);
+    refresh();
+  } catch (e) { toast(e.message, true); }
+  finally { btn.disabled = false; btn.textContent = "Run integrity scrub"; }
+});
+
+// ---------- polling ----------
+let timer = null;
+async function refresh() {
+  clearTimeout(timer);
+  try {
+    const [status, list, ev] = await Promise.all([
+      api("/cluster/status"), api("/objects?limit=200"), api("/cluster/events?limit=80"),
+    ]);
+    renderStatus(status);
+    renderObjects(list);
+    renderEvents(ev.events);
+    await loadDetails();
+    $("live").className = "live";
+    $("updated").textContent = "Live · " + fmtTime(new Date().toISOString());
+  } catch (e) {
+    $("live").className = "live off";
+    $("updated").textContent = "Controller unreachable";
+  }
+  timer = setTimeout(refresh, POLL_MS);
+}
+refresh();
+</script>
+</body>
+</html>

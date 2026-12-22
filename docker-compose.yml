@@ -1,4 +1,4 @@
-# Everything on one machine: 1 controller, 4 workers in 2 racks, 1+ clients.
+# Everything on one machine: 1 controller, 6 workers in 3 racks, 1+ clients.
 # Several machines: see docs/CLUSTER.md and deploy/.
 name: object-store
 
@@ -34,6 +34,11 @@ services:
       SCRUB_INTERVAL: ${SCRUB_INTERVAL:-60}
       REPAIR_DELAY: ${REPAIR_DELAY:-15}   # grace before copying a dead worker's chunks elsewhere
       MAX_TRANSFERS: ${MAX_TRANSFERS:-64}
+      ERASURE_CODE: ${ERASURE_CODE-3+2}   # 3 data + 2 parity chunks per stripe; empty = off
+      TIERING: ${TIERING:-true}           # erasure-code objects that nobody reads
+      COLD_AFTER_HOURS: ${COLD_AFTER_HOURS:-168}
+      HOT_READS: ${HOT_READS:-3}
+      TIER_INTERVAL: ${TIER_INTERVAL:-60}
       ENCRYPTION: ${ENCRYPTION:-true}
       MASTER_KEY: ${MASTER_KEY:-}         # empty: generated once and kept on the volume
       AUTH_ENABLED: ${AUTH_ENABLED:-true}
@@ -62,6 +67,14 @@ services:
     <<: *worker
     environment: {<<: *worker-env, WORKER_ID: worker4, WORKER_URL: "http://worker4:9000", RACK: rack2}
     volumes: ["worker4-data:/data"]
+  worker5:
+    <<: *worker
+    environment: {<<: *worker-env, WORKER_ID: worker5, WORKER_URL: "http://worker5:9000", RACK: rack3}
+    volumes: ["worker5-data:/data"]
+  worker6:
+    <<: *worker
+    environment: {<<: *worker-env, WORKER_ID: worker6, WORKER_URL: "http://worker6:9000", RACK: rack3}
+    volumes: ["worker6-data:/data"]
 
   client:
     build: ./client
@@ -107,5 +120,7 @@ volumes:
   worker2-data:
   worker3-data:
   worker4-data:
+  worker5-data:
+  worker6-data:
   prometheus-data:
   grafana-data:

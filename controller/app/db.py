@@ -39,11 +39,16 @@ CREATE TABLE IF NOT EXISTS objects (
     bucket         TEXT REFERENCES buckets(name), -- NULL for objects made with the native API
     key            TEXT,
     data_key       BLOB,                          -- wrapped with the master key; NULL = not encrypted
-    next_seq       INTEGER NOT NULL DEFAULT 0
+    next_seq       INTEGER NOT NULL DEFAULT 0,
+    storage_class  TEXT NOT NULL DEFAULT 'replicated' CHECK (storage_class IN ('replicated', 'erasure')),
+    pinned         INTEGER NOT NULL DEFAULT 0,    -- 1: the class was chosen by the user, never change it
+    heat           REAL NOT NULL DEFAULT 0,       -- recent reads, halved every HOT_WINDOW
+    heat_at        REAL NOT NULL DEFAULT 0        -- unix time of the last read
 );
 CREATE INDEX IF NOT EXISTS idx_objects_created ON objects(created_at);
 CREATE INDEX IF NOT EXISTS idx_objects_owner ON objects(owner);
 CREATE INDEX IF NOT EXISTS idx_objects_status ON objects(status) WHERE status <> 'complete';
+CREATE INDEX IF NOT EXISTS idx_objects_tier ON objects(storage_class, touched) WHERE status = 'complete' AND pinned = 0;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_objects_key ON objects(bucket, key) WHERE status = 'complete' AND bucket IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS custom_metadata (
@@ -67,9 +72,15 @@ CREATE TABLE IF NOT EXISTS chunks (
     id         TEXT PRIMARY KEY,                  -- "<object_id>-<seq:08d>"
     object_id  TEXT NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
     part       INTEGER NOT NULL,                  -- 0 unless uploaded in parts
-    idx        INTEGER NOT NULL,                  -- position inside the part
-    size       INTEGER NOT NULL,                  -- bytes of object data (before encryption)
+    idx        INTEGER NOT NULL,                  -- position inside the part; negative for parity chunks
+    size       INTEGER NOT NULL,                  -- bytes of object data (before encryption); 0 for parity
+    stored     INTEGER NOT NULL,                  -- bytes on disk
     checksum   TEXT NOT NULL,                     -- sha256 of the bytes as stored; the authority for integrity
+    -- Erasure coding: k data chunks (shard 0..k-1) and their parity chunks (shard k..) form a stripe.
+    -- Each has one copy; any k of them restore the others. NULL for replicated chunks.
+    stripe     INTEGER,                           -- unique inside the object
+    shard      INTEGER,
+    k          INTEGER,
     UNIQUE (object_id, part, idx)
 );
 
@@ -294,14 +305,15 @@ def forget_worker(worker_id: str) -> int | None:
 # ---- Objects ----
 
 def create_object(object_id: str, name: str, content_type: str, custom: dict[str, str], owner: str | None,
-                  status: str, data_key: bytes | None, bucket: str | None = None, key: str | None = None) -> None:
+                  status: str, data_key: bytes | None, bucket: str | None = None, key: str | None = None,
+                  storage_class: str = "replicated", pinned: bool = False) -> None:
     """Insert the row before any chunk is written, so reconciliation never mistakes the chunks for orphans."""
     now = now_iso()
     with tx() as c:
         c.execute(
-            "INSERT INTO objects (id, name, content_type, status, created_at, modified_at, touched, owner, bucket, key, data_key)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (object_id, name, content_type, status, now, now, time.time(), owner, bucket, key, data_key),
+            "INSERT INTO objects (id, name, content_type, status, created_at, modified_at, touched, owner, bucket, key, data_key,"
+            " storage_class, pinned) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (object_id, name, content_type, status, now, now, time.time(), owner, bucket, key, data_key, storage_class, pinned),
         )
         c.executemany("INSERT INTO custom_metadata (object_id, key, value) VALUES (?, ?, ?)",
                       [(object_id, k, v) for k, v in custom.items()])
@@ -309,8 +321,8 @@ def create_object(object_id: str, name: str, content_type: str, custom: dict[str
 
 def next_seq(object_id: str) -> int:
     """Reserve the next chunk number of an object."""
-    row = query_one("UPDATE objects SET next_seq = next_seq + 1, touched = ? WHERE id = ?"
-                    " AND status IN ('pending', 'uploading') RETURNING next_seq - 1 AS seq", (time.time(), object_id))
+    row = query_one("UPDATE objects SET next_seq = next_seq + 1, touched = CASE status WHEN 'complete' THEN touched ELSE ? END"
+                    " WHERE id = ? AND status <> 'deleting' RETURNING next_seq - 1 AS seq", (time.time(), object_id))
     if row is None:
         raise Conflict("the upload was aborted")
     return row["seq"]
@@ -318,8 +330,15 @@ def next_seq(object_id: str) -> int:
 
 def _insert_chunks(c: sqlite3.Connection, object_id: str, part: int, chunks: list) -> None:
     now = time.time()
-    c.executemany("INSERT INTO chunks (id, object_id, part, idx, size, checksum) VALUES (?, ?, ?, ?, ?, ?)",
-                  [(ch.id, object_id, part, i, ch.size, ch.checksum) for i, ch in enumerate(chunks)])
+    rows, position = [], 0
+    for ch in chunks:
+        if ch.is_parity:
+            idx = -1 - seq_of(ch.id)
+        else:
+            idx, position = position, position + 1
+        rows.append((ch.id, object_id, part, idx, ch.size, ch.stored, ch.checksum, ch.stripe, ch.shard, ch.k))
+    c.executemany("INSERT INTO chunks (id, object_id, part, idx, size, stored, checksum, stripe, shard, k)"
+                  " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
     c.executemany("INSERT INTO replicas (chunk_id, worker_id, state, added_at) VALUES (?, ?, 'ok', ?)",
                   [(ch.id, w, now) for ch in chunks for w in ch.workers])
 
@@ -346,7 +365,7 @@ def finish_object(object_id: str, stored, etag: str) -> str | None:
     with tx() as c:
         _insert_chunks(c, object_id, 0, stored.chunks)
         return _complete(c, object_id, "pending", size=stored.size, checksum=stored.sha256, checksum_type="full",
-                         etag=etag, num_chunks=len(stored.chunks))
+                         etag=etag, num_chunks=sum(not ch.is_parity for ch in stored.chunks))
 
 
 def save_part(object_id: str, part: int, stored) -> list[dict]:
@@ -382,7 +401,7 @@ def finish_parts(object_id: str, keep: list[int], checksum: str, checksum_type: 
         if set(keep) - parts.keys():
             raise Conflict("a part disappeared while the upload was being completed")
         dropped = [copy for p in parts.keys() - set(keep) for copy in _drop_part(c, object_id, p)]
-        n = c.execute("SELECT COUNT(*) FROM chunks WHERE object_id = ?", (object_id,)).fetchone()[0]
+        n = c.execute("SELECT COUNT(*) FROM chunks WHERE object_id = ? AND idx >= 0", (object_id,)).fetchone()[0]
         old = _complete(c, object_id, "uploading", size=sum(parts[p] for p in keep), checksum=checksum,
                         checksum_type=checksum_type, etag=etag, num_chunks=n)
         c.execute("DELETE FROM parts WHERE object_id = ?", (object_id,))
@@ -425,7 +444,7 @@ def list_complete_objects(limit: int, offset: int, owner: str | None = None) -> 
     where, params = "status = 'complete'", ()
     if owner is not None:
         where, params = "status = 'complete' AND owner = ?", (owner,)
-    rows = query(f"SELECT id, name, size, content_type, created_at, owner, bucket FROM objects WHERE {where}"
+    rows = query(f"SELECT id, name, size, content_type, created_at, owner, bucket, storage_class FROM objects WHERE {where}"
                  " ORDER BY created_at DESC, id LIMIT ? OFFSET ?", (*params, limit, offset))
     return rows, query_one(f"SELECT COUNT(*) AS n FROM objects WHERE {where}", params)["n"]
 
@@ -433,7 +452,7 @@ def list_complete_objects(limit: int, offset: int, owner: str | None = None) -> 
 # ---- Chunks ----
 
 _CHUNK_COLS = """
-    SELECT c.id, c.object_id, c.size, c.checksum, o.status AS object_status,
+    SELECT c.id, c.object_id, c.size, c.stored, c.checksum, c.stripe, c.shard, c.k, o.status AS object_status,
            r.worker_id, r.state, r.added_at, w.status AS worker_status, w.url AS worker_url, w.rack
     FROM chunks c JOIN objects o ON o.id = c.object_id
     LEFT JOIN replicas r ON r.chunk_id = c.id
@@ -444,7 +463,7 @@ _CHUNK_COLS = """
 def _group(rows: list[sqlite3.Row]) -> list[dict]:
     chunks: dict[str, dict] = {}
     for r in rows:
-        ch = chunks.setdefault(r["id"], {k: r[k] for k in ("id", "object_id", "size", "checksum", "object_status")}
+        ch = chunks.setdefault(r["id"], {k: r[k] for k in ("id", "object_id", "size", "stored", "checksum", "stripe", "shard", "k", "object_status")}
                                | {"seq": seq_of(r["id"]), "replicas": []})
         if r["worker_id"] is not None:
             ch["replicas"].append({"worker_id": r["worker_id"], "state": r["state"], "rack": r["rack"] or "", "added_at": r["added_at"],
@@ -453,8 +472,77 @@ def _group(rows: list[sqlite3.Row]) -> list[dict]:
 
 
 def object_chunks(object_id: str) -> list[dict]:
-    """Chunks of an object in order, each with its replicas."""
-    return _group(query(_CHUNK_COLS + " WHERE c.object_id = ? ORDER BY c.part, c.idx, r.worker_id", (object_id,)))
+    """Data chunks of an object in order, then its parity chunks, each with its replicas."""
+    return _group(query(_CHUNK_COLS + " WHERE c.object_id = ? ORDER BY c.idx < 0, c.part, c.idx, r.worker_id", (object_id,)))
+
+
+def is_parity(chunk: dict) -> bool:
+    return chunk["stripe"] is not None and chunk["shard"] >= chunk["k"]
+
+
+def stripe_chunks(object_id: str, stripe: int) -> list[dict]:
+    return _group(query(_CHUNK_COLS + " WHERE c.object_id = ? AND c.stripe = ? ORDER BY c.shard, r.worker_id", (object_id, stripe)))
+
+
+def make_stripe(object_id: str, data: list[tuple[str, str]], parity: list, drop: list[tuple[str, str]], last: bool) -> bool:
+    """Turn replicated chunks into an erasure-coded stripe, in one transaction. data is [(chunk id, worker
+    that keeps it)], drop the copies that are no longer needed. False if something changed meanwhile."""
+    with tx() as c:
+        for cid, w in data:
+            if c.execute("SELECT 1 FROM replicas r JOIN chunks c ON c.id = r.chunk_id JOIN objects o ON o.id = c.object_id"
+                         " WHERE r.chunk_id = ? AND r.worker_id = ? AND r.state = 'ok' AND c.stripe IS NULL"
+                         " AND o.status = 'complete'", (cid, w)).fetchone() is None:
+                return False
+        c.executemany("UPDATE chunks SET stripe = ?, shard = ?, k = ? WHERE id = ?",
+                      [(parity[0].stripe, i, len(data), cid) for i, (cid, _) in enumerate(data)])
+        part = c.execute("SELECT part FROM chunks WHERE id = ?", (data[0][0],)).fetchone()["part"]
+        _insert_chunks(c, object_id, part, parity)
+        c.executemany("DELETE FROM replicas WHERE chunk_id = ? AND worker_id = ?", drop)
+        if last:
+            c.execute("UPDATE objects SET storage_class = 'erasure' WHERE id = ?", (object_id,))
+        return True
+
+
+def dissolve_stripes(object_id: str) -> list[dict]:
+    """Make an object replicated again: repair will add the second copies. Returns the parity copies to delete."""
+    with tx() as c:
+        copies = [dict(r) for r in c.execute(
+            "SELECT r.chunk_id, w.url FROM chunks c JOIN replicas r ON r.chunk_id = c.id JOIN workers w ON w.id = r.worker_id"
+            " WHERE c.object_id = ? AND c.idx < 0", (object_id,))]
+        c.execute("DELETE FROM chunks WHERE object_id = ? AND idx < 0", (object_id,))
+        c.execute("UPDATE chunks SET stripe = NULL, shard = NULL, k = NULL WHERE object_id = ?", (object_id,))
+        c.execute("UPDATE objects SET storage_class = 'replicated' WHERE id = ?", (object_id,))
+        return copies
+
+
+# ---- Storage class ----
+
+def add_reads(reads: dict[str, float]) -> None:
+    """Add to the heat of objects, after cooling it for the time since their last read."""
+    now = time.time()
+    with tx() as c:
+        for object_id, n in reads.items():
+            r = c.execute("SELECT heat, heat_at FROM objects WHERE id = ?", (object_id,)).fetchone()
+            if r is not None:
+                c.execute("UPDATE objects SET heat = ?, heat_at = ? WHERE id = ?",
+                          (r["heat"] * 0.5 ** ((now - r["heat_at"]) / config.HOT_WINDOW) + n, now, object_id))
+
+
+def cold_objects(limit: int) -> list[sqlite3.Row]:
+    cutoff = time.time() - config.COLD_AFTER
+    return query("SELECT * FROM objects WHERE status = 'complete' AND pinned = 0 AND storage_class = 'replicated'"
+                 " AND touched < ?1 AND heat_at < ?1 AND size >= ?2 ORDER BY touched LIMIT ?3", (cutoff, config.TIER_MIN_SIZE, limit))
+
+
+def hot_objects(limit: int) -> list[sqlite3.Row]:
+    now, enough = time.time(), config.HOT_READS - 0.5  # reads cool down a little before they are counted
+    return [o for o in query("SELECT * FROM objects WHERE status = 'complete' AND pinned = 0 AND storage_class = 'erasure'"
+                             " AND heat >= ? ORDER BY heat DESC LIMIT ?", (enough, limit))
+            if o["heat"] * 0.5 ** ((now - o["heat_at"]) / config.HOT_WINDOW) >= enough]
+
+
+def pin(object_id: str, pinned: bool) -> None:
+    execute("UPDATE objects SET pinned = ? WHERE id = ?", (pinned, object_id))
 
 
 def get_chunks(ids: list[str]) -> dict[str, dict]:
@@ -499,24 +587,24 @@ def mark_replica_corrupt(chunk_id: str, worker_id: str) -> None:
     execute("UPDATE replicas SET state = 'corrupt' WHERE chunk_id = ? AND worker_id = ?", (chunk_id, worker_id))
 
 
-def delete_replica(chunk_id: str, worker_id: str) -> None:
-    execute("DELETE FROM replicas WHERE chunk_id = ? AND worker_id = ?", (chunk_id, worker_id))
+def delete_replica(chunk_id: str, worker_id: str) -> bool:
+    return 1 == execute("DELETE FROM replicas WHERE chunk_id = ? AND worker_id = ?", (chunk_id, worker_id))
 
 
 COUNTS_SQL = "SELECT worker_id, COUNT(*) AS n FROM replicas GROUP BY worker_id"
 
 # Per chunk: how many copies are available (state 'ok' on an alive worker).
 _AVAIL = """
-    SELECT c.id, (SELECT COUNT(*) FROM replicas r JOIN workers w ON w.id = r.worker_id
+    SELECT c.id, c.object_id, c.stripe, c.k, (SELECT COUNT(*) FROM replicas r JOIN workers w ON w.id = r.worker_id
                   WHERE r.chunk_id = c.id AND r.state = 'ok' AND w.status = 'alive') AS avail
     FROM chunks c JOIN objects o ON o.id = c.object_id AND o.status IN ('complete', 'uploading')
 """
-OFF_TARGET_SQL = f"SELECT id, avail FROM ({_AVAIL}) WHERE avail <> ? ORDER BY avail, id"
+OFF_TARGET_SQL = f"SELECT * FROM ({_AVAIL}) WHERE avail <> CASE WHEN stripe IS NULL THEN ? ELSE 1 END ORDER BY avail, id"
 CORRUPT_SQL = """
-    SELECT r.chunk_id, r.worker_id, w.url AS worker_url,
+    SELECT r.chunk_id, r.worker_id, w.url AS worker_url, c.object_id, c.stripe, c.k,
            (SELECT COUNT(*) FROM replicas g JOIN workers gw ON gw.id = g.worker_id
             WHERE g.chunk_id = r.chunk_id AND g.state = 'ok' AND gw.status = 'alive') AS avail
-    FROM replicas r JOIN workers w ON w.id = r.worker_id AND w.status = 'alive'
+    FROM replicas r JOIN workers w ON w.id = r.worker_id AND w.status = 'alive' JOIN chunks c ON c.id = r.chunk_id
     WHERE r.state = 'corrupt'
 """
 
@@ -534,9 +622,26 @@ def summary(max_age: float = 0.0) -> dict:
     if time.time() - _summary[0] <= max_age:
         return _summary[1]
     totals = scan_sync("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b FROM objects WHERE status = 'complete'")[0]
+    # can_lose: how many more workers a chunk survives. -1 = it cannot be read now.
+    chunks = {"healthy": 0, "under_replicated": 0, "unavailable": 0, "over_replicated": 0}
+    can_lose: dict[int, int] = {}
+
+    def tally(n: int, spare: int, target: int, extra: bool) -> None:
+        can_lose[max(spare, -1)] = can_lose.get(max(spare, -1), 0) + n
+        chunks["unavailable" if spare < 0 else "under_replicated" if spare < target else "over_replicated" if extra else "healthy"] += n
+
+    rf = config.REPLICATION_FACTOR
+    for r in scan_sync(f"SELECT avail, COUNT(*) AS n FROM ({_AVAIL}) WHERE stripe IS NULL GROUP BY avail"):
+        tally(r["n"], r["avail"] - 1, rf - 1, r["avail"] > rf)
+    for r in scan_sync(f"SELECT k, blocks, good, extra, COUNT(*) AS n FROM (SELECT k, COUNT(*) AS blocks, SUM(avail > 0) AS good,"
+                       f" MAX(avail) > 1 AS extra FROM ({_AVAIL}) WHERE stripe IS NOT NULL GROUP BY object_id, stripe)"
+                       " GROUP BY k, blocks, good, extra"):
+        tally(r["n"] * r["k"], r["good"] - r["k"], r["blocks"] - r["k"], bool(r["extra"]))
+    classes = {r["storage_class"]: {"objects": r["n"], "bytes": r["b"]} for r in scan_sync(
+        "SELECT storage_class, COUNT(*) AS n, SUM(size) AS b FROM objects WHERE status = 'complete' GROUP BY storage_class")}
     s = {
-        "objects": totals["n"], "bytes": totals["b"],
-        "histogram": {r["avail"]: r["n"] for r in scan_sync(f"SELECT avail, COUNT(*) AS n FROM ({_AVAIL}) GROUP BY avail")},
+        "objects": totals["n"], "bytes": totals["b"], "chunks": chunks, "can_lose": can_lose, "classes": classes,
+        "stored_bytes": scan_sync("SELECT COALESCE(SUM(c.stored), 0) AS b FROM replicas r JOIN chunks c ON c.id = r.chunk_id")[0]["b"],
         "corrupt": scan_sync("SELECT COUNT(*) AS n FROM replicas WHERE state = 'corrupt'")[0]["n"],
         "copies": {r["worker_id"]: r["n"] for r in scan_sync(
             "SELECT worker_id, COUNT(*) AS n FROM replicas WHERE state = 'ok' GROUP BY worker_id")},

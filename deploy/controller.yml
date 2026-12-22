@@ -13,6 +13,9 @@ services:
       REPAIR_DELAY: ${REPAIR_DELAY:-300}      # a machine that only reboots should not trigger copying
       SCRUB_INTERVAL: ${SCRUB_INTERVAL:-86400}
       MAX_TRANSFERS: ${MAX_TRANSFERS:-64}
+      ERASURE_CODE: ${ERASURE_CODE:-}         # for example 4+2; needs at least 7 workers to repair a lost one
+      TIERING: ${TIERING:-true}
+      COLD_AFTER_HOURS: ${COLD_AFTER_HOURS:-168}
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:?set INTERNAL_TOKEN, the same on every machine (openssl rand -hex 32)}
       AUTH_USERS: ${AUTH_USERS:?set AUTH_USERS=name:password:role,...}
       METRICS_TOKEN: ${METRICS_TOKEN:-}

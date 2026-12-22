@@ -16,12 +16,8 @@ def cluster_status() -> dict:
     rf = config.REPLICATION_FACTOR
     now = time.time()
     s = db.summary(max_age=0.2)  # several people watching must not multiply the scans
-    copies, hist = s["copies"], s["histogram"]
-    total = sum(hist.values())
-    healthy = hist.get(rf, 0)
-    unavailable = hist.get(0, 0)
-    under = sum(n for avail, n in hist.items() if 0 < avail < rf)
-    over = sum(n for avail, n in hist.items() if avail > rf)
+    copies, chunks = s["copies"], s["chunks"]
+    under, unavailable = chunks["under_replicated"], chunks["unavailable"]
     workers = [
         {
             "id": w["id"],
@@ -45,13 +41,12 @@ def cluster_status() -> dict:
         "cluster_id": db.cluster_id(),
         "objects": s["objects"],
         "logical_bytes": s["bytes"],
-        "chunks": {
-            "total": total,
-            "healthy": healthy,
-            "under_replicated": under,
-            "unavailable": unavailable,
-            "over_replicated": over,
-        },
+        "stored_bytes": s["stored_bytes"],
+        "storage_classes": s["classes"],
+        "erasure_code": f"{config.EC_DATA}+{config.EC_PARITY}" if config.EC_DATA else None,
+        "tiering": config.TIERING,
+        "chunks": {"total": sum(chunks.values()), **chunks},
+        "chunks_by_workers_they_can_lose": {str(n): s["can_lose"][n] for n in sorted(s["can_lose"]) if n >= 0},
         "corrupt_replicas": s["corrupt"],
         "repair_delay_seconds": config.REPAIR_DELAY,
         "repair_starts_in_seconds": round(maintenance.repair_wait_remaining(), 1) if under else 0,

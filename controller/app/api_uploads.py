@@ -27,6 +27,7 @@ class StartIn(BaseModel):
     name: str = Field(min_length=1, max_length=1024)
     content_type: str | None = Field(default=None, max_length=256)
     metadata: dict = {}
+    storage_class: str | None = None
 
 
 class CompleteIn(BaseModel):
@@ -60,7 +61,8 @@ async def checked(source, expected: str | None) -> AsyncIterator[bytes]:
 def start_upload(body: StartIn, user: Principal = Depends(current_user)) -> dict:
     name = os.path.basename(body.name) or "unnamed"
     upload_id = storage.begin_upload(name, _guess_content_type(name, body.content_type),
-                                     normalize_metadata(body.metadata, allow_null=False), owner_of(user))
+                                     normalize_metadata(body.metadata, allow_null=False), owner_of(user),
+                                     storage_class=body.storage_class)
     return _describe(db.get_object(upload_id))
 
 

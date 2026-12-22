@@ -75,6 +75,17 @@ def test_multipart_range_and_copy(alice, bucket):
     assert alice.get_object(Bucket=bucket, Key="copy")["Body"].read() == data
 
 
+def test_storage_classes(alice, bucket):
+    data = os.urandom(4 * MB)
+    for name, shown in (("STANDARD", None), ("STANDARD_IA", "STANDARD_IA"), ("INTELLIGENT_TIERING", None)):
+        alice.put_object(Bucket=bucket, Key=name, Body=data, StorageClass=name)
+        got = alice.get_object(Bucket=bucket, Key=name)
+        assert got["Body"].read() == data and got.get("StorageClass") == shown
+    listed = {o["Key"]: o["StorageClass"] for o in alice.list_objects_v2(Bucket=bucket)["Contents"]}
+    assert listed == {"STANDARD": "STANDARD", "STANDARD_IA": "STANDARD_IA", "INTELLIGENT_TIERING": "STANDARD"}
+    assert code(alice.put_object, Bucket=bucket, Key="x", Body=b"", StorageClass="GLACIER") == "InvalidStorageClass"
+
+
 def test_multipart_by_hand(alice, bucket):
     up = alice.create_multipart_upload(Bucket=bucket, Key="k")["UploadId"]
     a = alice.upload_part(Bucket=bucket, Key="k", UploadId=up, PartNumber=1, Body=b"a" * 100)["ETag"]

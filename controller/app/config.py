@@ -21,6 +21,18 @@ PORT = _int("PORT", 8000)
 
 CHUNK_SIZE = _int("CHUNK_SIZE", 1024 * 1024)
 REPLICATION_FACTOR = _int("REPLICATION_FACTOR", 2)
+
+# ---- Erasure coding ("3+2": every 3 chunks get 2 parity chunks; empty = off) ----
+EC_DATA, EC_PARITY = (int(n) for n in (os.environ.get("ERASURE_CODE") or "0+0").split("+"))
+# Automatic storage class: objects nobody read for COLD_AFTER seconds are erasure coded, and
+# become replicated again once they are read HOT_READS times within about HOT_WINDOW seconds.
+TIERING = _bool("TIERING", True) and EC_DATA > 0
+TIER_INTERVAL = _float("TIER_INTERVAL", 60.0)
+COLD_AFTER = _float("COLD_AFTER_HOURS", 24 * 7.0) * 3600
+HOT_READS = _float("HOT_READS", 3.0)
+HOT_WINDOW = _float("HOT_WINDOW_HOURS", 24.0) * 3600
+TIER_MIN_SIZE = _int("TIER_MIN_SIZE", 1024 * 1024)  # smaller objects gain little: they fill no stripe
+
 CHUNK_PARALLELISM = _int("CHUNK_PARALLELISM", 4)  # chunks in flight per upload or download
 # Admission control. Memory use is about MAX_TRANSFERS * CHUNK_PARALLELISM * 2 MB at most; beyond
 # that, transfers wait up to TRANSFER_WAIT seconds and are then told to come back later (503).

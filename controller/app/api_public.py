@@ -8,8 +8,9 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, Header, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel
 
-from . import config, db, storage
+from . import config, db, maintenance, storage
 from .auth import current_user
 from .errors import api_error
 from .security import Principal
@@ -19,6 +20,10 @@ router = APIRouter(prefix="/api/v1/objects", tags=["objects"])
 MAX_META_KEYS = 100
 MAX_META_KEY_LEN = 128
 MAX_META_VALUE_LEN = 2048
+
+
+class StorageClassIn(BaseModel):
+    storage_class: str
 
 
 # ---------------------------------------------------------------- helpers
@@ -65,21 +70,26 @@ def _ordered_replicas(chunk: dict) -> list[dict]:
     return first + [r for r in chunk["replicas"] if r not in first]
 
 
+def _describe(c: dict) -> dict:
+    out = {"id": c["id"], "stored_size": c["stored"], "checksum": c["checksum"],
+           "replicas": [{k: r[k] for k in ("worker_id", "rack", "state", "worker_status")} for r in _ordered_replicas(c)]}
+    return out if c["stripe"] is None else out | {"stripe": c["stripe"], "shard": c["shard"]}
+
+
 def object_metadata(obj) -> dict:
     """The full metadata body: system fields, custom metadata and chunk locations."""
+    chunks = db.object_chunks(obj["id"])
     return {
         **{k: obj[k] for k in ("id", "name", "size", "content_type", "checksum", "checksum_type", "etag", "num_chunks",
-                               "created_at", "modified_at", "owner", "bucket", "key")},
+                               "created_at", "modified_at", "owner", "bucket", "key", "storage_class")},
+        "storage_class_chosen_by": "user" if obj["pinned"] else "cluster",
         "checksum_algorithm": "sha256",
         "chunk_size": config.CHUNK_SIZE,
         "encrypted": obj["data_key"] is not None,
         "replication_factor": config.REPLICATION_FACTOR,
         "custom_metadata": db.get_custom_metadata(obj["id"]),
-        "chunks": [
-            {"index": i, "id": c["id"], "size": c["size"], "checksum": c["checksum"],
-             "replicas": [{k: r[k] for k in ("worker_id", "rack", "state", "worker_status")} for r in _ordered_replicas(c)]}
-            for i, c in enumerate(db.object_chunks(obj["id"]))
-        ],
+        "chunks": [{"index": i, "size": c["size"], **_describe(c)} for i, c in enumerate(c for c in chunks if not db.is_parity(c))],
+        "parity_chunks": [_describe(c) for c in chunks if db.is_parity(c)],
     }
 
 
@@ -161,6 +171,7 @@ def owner_of(user: Principal) -> str | None:
 async def upload_object(
     file: UploadFile | None = File(default=None, description="The object's binary data"),
     metadata: str | None = Form(default=None, description="JSON object of custom key-value metadata"),
+    storage_class: str | None = Form(default=None, description="auto (default), replicated or erasure"),
     user: Principal = Depends(current_user),
 ):
     if file is None:
@@ -168,7 +179,7 @@ async def upload_object(
     name = os.path.basename(file.filename or "") or "unnamed"
     try:
         obj = await storage.put_object(name, _guess_content_type(name, file.content_type), parse_metadata(metadata),
-                                       owner_of(user), _blocks(file))
+                                       owner_of(user), _blocks(file), storage_class=storage_class)
     finally:
         await file.close()
     return JSONResponse(status_code=201, content=object_metadata(obj), headers={"Location": f"/api/v1/objects/{obj['id']}"})
@@ -222,6 +233,19 @@ async def patch_metadata(object_id: str, request: Request, user: Principal = Dep
     if obj is None:  # deleted between the check and the update
         raise api_error(404, "object_not_found", f"object {object_id} does not exist")
     return object_metadata(obj)
+
+
+# ---------------------------------------------------------------- storage class
+
+@router.put("/{object_id}/storage-class")
+async def set_storage_class(object_id: str, body: StorageClassIn, user: Principal = Depends(current_user)):
+    """Choose how an object is stored, or leave it to the cluster again with 'auto'. The data stays readable."""
+    obj = get_visible_object(object_id, user)
+    kind, pinned = storage.pick_class(body.storage_class)
+    if pinned and not await maintenance.change_class(obj, kind, f"chosen by {user.username}"):
+        raise api_error(503, "storage_class_unchanged", "not enough workers are alive for this change, or the object is being repaired")
+    db.pin(object_id, pinned)
+    return object_metadata(get_visible_object(object_id, user))
 
 
 # ---------------------------------------------------------------- delete

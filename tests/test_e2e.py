@@ -22,11 +22,11 @@ pytestmark = pytest.mark.e2e
 @pytest.fixture(autouse=True)
 def cluster_healthy():
     """Every test starts (and leaves) all workers running with a fully replicated cluster."""
-    if status()["workers_alive"] < 4:
+    if status()["workers_alive"] < len(WORKERS):
         compose("start", *WORKERS)
     wait_for(healthy, what="a healthy cluster before the test")
     yield
-    if status()["workers_alive"] < 4:
+    if status()["workers_alive"] < len(WORKERS):
         compose("start", *WORKERS)
 
 
@@ -35,9 +35,12 @@ def store():
     """Upload helper that deletes everything it created at the end of the test."""
     created: list[str] = []
 
-    def upload(data: bytes, name: str = "test.bin", metadata: dict | None = None, ctype: str | None = None) -> dict:
+    def upload(data: bytes, name: str = "test.bin", metadata: dict | None = None, ctype: str | None = None,
+               storage_class: str | None = None) -> dict:
         files = {"file": (name, data, ctype) if ctype else (name, data)}
         form = {"metadata": json.dumps(metadata)} if metadata is not None else {}
+        if storage_class:
+            form["storage_class"] = storage_class
         r = http.post(f"{API}/objects", files=files, data=form, timeout=120)
         assert r.status_code == 201, r.text
         created.append(r.json()["id"])
@@ -84,7 +87,7 @@ def test_chunking_distribution_and_replication(store):
         holders = [r["worker_id"] for r in c["replicas"] if r["state"] == "ok"]
         assert len({RACKS[w] for w in holders}) == 2, "the two copies must be in different racks"
         used.update(holders)
-    assert used == set(WORKERS), "chunks should be spread over all 4 workers"
+    assert used == set(WORKERS), "chunks should be spread over all workers"
     on_disk = sum(chunk_files(w, m["id"]) for w in WORKERS)
     assert on_disk == 12, "6 chunks x 2 copies should exist as files on the workers"
 
@@ -138,12 +141,12 @@ def test_worker_failure_and_recovery(store):
     t0 = now_iso()
     try:
         compose("stop", "worker2")
-        s = wait_for(lambda s: s["workers_alive"] == 3, timeout=30, what="worker2 to be marked dead")
+        s = wait_for(lambda s: s["workers_alive"] == 5, timeout=30, what="worker2 to be marked dead")
         assert not s["replication_factor_maintained"], "losing a worker must show RF not maintained"
         assert s["chunks"]["unavailable"] == 0
         assert download(m["id"]) == data, "object must stay available from the other copies"
         s = wait_for(lambda s: s["replication_factor_maintained"], timeout=60, what="re-replication")
-        assert s["workers_alive"] == 3
+        assert s["workers_alive"] == 5
         for c in meta(m["id"])["chunks"]:
             live = [r for r in c["replicas"] if r["state"] == "ok" and r["worker_status"] == "alive"]
             assert len(live) == 2 and "worker2" not in {r["worker_id"] for r in live}
@@ -162,13 +165,66 @@ def test_losing_a_whole_rack_keeps_every_object_readable(store):
     m = store(data)
     try:
         compose("stop", "worker1", "worker2")
-        s = wait_for(lambda s: s["workers_alive"] == 2, timeout=30, what="rack1 to be marked dead")
+        s = wait_for(lambda s: s["workers_alive"] == 4, timeout=30, what="rack1 to be marked dead")
         assert s["chunks"]["unavailable"] == 0 and download(m["id"]) == data
     finally:
         compose("start", "worker1", "worker2")
     wait_for(healthy, timeout=90, what="rack1 to return")
     for c in meta(m["id"])["chunks"]:
         assert len({r["rack"] for r in c["replicas"] if r["state"] == "ok"}) == 2
+
+
+def test_erasure_coding_survives_a_rack_and_repairs(store):
+    data = os.urandom(int(7.5 * MB))
+    m = store(data, storage_class="erasure")
+    assert m["storage_class"] == "erasure" and len(m["chunks"]) == 8 and len(m["parity_chunks"]) == 6
+    blocks = m["chunks"] + m["parity_chunks"]
+    for stripe in {b["stripe"] for b in blocks}:
+        held = [r["worker_id"] for b in blocks if b["stripe"] == stripe for r in b["replicas"]]
+        racks = [RACKS[w] for w in held]
+        assert len(held) == len(set(held)) and max(map(racks.count, racks)) <= 2, held
+    on_disk = sum(b["stored_size"] for b in blocks)
+    assert on_disk < 1.9 * len(data)
+    try:
+        compose("stop", "worker3", "worker4")
+        wait_for(lambda s: s["workers_alive"] == 4, timeout=30, what="rack2 to be marked dead")
+        assert download(m["id"]) == data, "lost chunks are computed from the others"
+        r = http.get(f"{API}/objects/{m['id']}", headers={"Range": f"bytes={MB - 5}-{4 * MB}"})
+        assert r.content == data[MB - 5:4 * MB + 1]
+        compose("start", "worker3")
+        wait_for(lambda s: s["workers_alive"] == 5 and s["replication_factor_maintained"], timeout=60, what="lost chunks to be computed")
+    finally:
+        compose("start", "worker3", "worker4")
+    wait_for(healthy, timeout=60, what="rack2 to return")
+    assert download(m["id"]) == data
+
+
+def test_a_corrupt_chunk_of_a_stripe_is_computed_again(store):
+    data = os.urandom(3 * MB)
+    m = store(data, storage_class="erasure")
+    for b in (m["chunks"][0], m["parity_chunks"][0]):
+        corrupt(b["replicas"][0]["worker_id"], b["id"])
+    r = http.post(f"{API}/admin/scrub", timeout=120).json()
+    assert sum(w["corrupt"] for w in r["workers"]) == 2 and r["repair"]["copies_created"] == 2
+    corrupt(m["chunks"][1]["replicas"][0]["worker_id"], m["chunks"][1]["id"])
+    assert download(m["id"]) == data, "a read notices the damage and computes the chunk"
+    wait_for(healthy, timeout=30, what="the blocks to be repaired")
+    assert download(m["id"]) == data
+
+
+def test_changing_the_storage_class(store):
+    data = os.urandom(6 * MB)
+    m = store(data)
+    before = {c["id"]: c["checksum"] for c in m["chunks"]}
+    for kind in ("erasure", "replicated"):
+        r = http.put(f"{API}/objects/{m['id']}/storage-class", json={"storage_class": kind})
+        assert r.status_code == 200 and r.json()["storage_class"] == kind and r.json()["storage_class_chosen_by"] == "user"
+        assert {c["id"]: c["checksum"] for c in r.json()["chunks"]} == before, "the data is not written again"
+        assert download(m["id"]) == data
+        wait_for(healthy, timeout=30, what=f"the {kind} object to be fully protected")
+    files = sum(chunk_files(w, m["id"]) for w in WORKERS)
+    assert files == 12, "6 chunks x 2 copies, no parity left"
+    assert http.put(f"{API}/objects/{m['id']}/storage-class", json={"storage_class": "gold"}).status_code == 400
 
 
 def test_a_worker_of_another_cluster_is_refused():

@@ -33,6 +33,22 @@ _CODES = {"slow_down": "SlowDown", "insufficient_workers": "ServiceUnavailable",
           "invalid_part_order": "InvalidPartOrder", "upload_not_found": "NoSuchUpload"}
 
 
+# S3 names for the storage classes. INTELLIGENT_TIERING, and no class at all, leave the choice to the cluster.
+_CLASSES = {None: None, "INTELLIGENT_TIERING": None, "STANDARD": storage.REPLICATED, "STANDARD_IA": storage.ERASURE}
+
+
+def _class(headers: dict) -> str | None:
+    try:
+        wanted = _CLASSES[headers.get("x-amz-storage-class")]
+    except KeyError:
+        raise S3Error(400, "InvalidStorageClass", "use STANDARD, STANDARD_IA (erasure coded) or INTELLIGENT_TIERING")
+    return None if wanted == storage.ERASURE and not config.EC_DATA else wanted
+
+
+def _class_name(obj) -> str:
+    return "STANDARD_IA" if obj["storage_class"] == storage.ERASURE else "STANDARD"
+
+
 class Dispatch:
     """ASGI middleware: hand signed requests to the S3 API, pass everything else on."""
 
@@ -218,7 +234,7 @@ def _list_objects(bucket: str, q: dict) -> Response:
         out += _tag("NextMarker", enc(more))
     for o in objects:
         out += (f"<Contents>{_tag('Key', enc(o['key']))}{_tag('LastModified', _iso(o['modified_at']))}"
-                f"<ETag>&quot;{o['etag']}&quot;</ETag>{_tag('Size', o['size'])}{_tag('StorageClass', 'STANDARD')}</Contents>")
+                f"<ETag>&quot;{o['etag']}&quot;</ETag>{_tag('Size', o['size'])}{_tag('StorageClass', _class_name(o))}</Contents>")
     out += "".join(f"<CommonPrefixes>{_tag('Prefix', enc(p))}</CommonPrefixes>" for p in prefixes)
     return _xml("ListBucketResult", out)
 
@@ -250,6 +266,8 @@ def _user_metadata(headers: dict[str, str]) -> dict[str, str]:
 def _object_headers(obj) -> dict[str, str]:
     meta = {f"x-amz-meta-{k}": v for k, v in db.get_custom_metadata(obj["id"]).items()
             if re.fullmatch(r"[A-Za-z0-9_.-]+", k) and v.isascii() and v.isprintable()}
+    if obj["storage_class"] == storage.ERASURE:
+        meta["x-amz-storage-class"] = _class_name(obj)  # S3 leaves it out for STANDARD
     return {"Last-Modified": _http_date(obj["modified_at"]), **meta}
 
 
@@ -293,11 +311,11 @@ async def _object(request: Request, method: str, bucket: str, key: str, q: dict,
         custom = _user_metadata(headers)
         if copied and headers.get("x-amz-metadata-directive", "COPY") == "COPY":
             custom, ctype = db.get_custom_metadata(copied["id"]), copied["content_type"]
-        obj = await storage.put_object(name, ctype, custom, user.username, source, bucket, key)
+        obj = await storage.put_object(name, ctype, custom, user.username, source, bucket, key, _class(headers))
         return _copied("CopyObjectResult", obj["etag"], obj["modified_at"]) if copied else Response(headers={"ETag": f'"{obj["etag"]}"'})
 
     if method == "POST" and "uploads" in q:
-        upload_id = storage.begin_upload(name, ctype, _user_metadata(headers), user.username, bucket, key)
+        upload_id = storage.begin_upload(name, ctype, _user_metadata(headers), user.username, bucket, key, _class(headers))
         return _xml("InitiateMultipartUploadResult", _tag("Bucket", bucket) + _tag("Key", key) + _tag("UploadId", upload_id))
 
     if method == "POST" and "uploadId" in q:

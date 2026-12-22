@@ -15,6 +15,7 @@ def database(tmp_path):
     crypto.init()
     db.init(str(tmp_path / "meta.db"))
     storage.counts.clear()
+    storage.reads.clear()
     for state in (maintenance._unverified, maintenance._dead_since, maintenance._last_reported):
         state.clear()
     yield db

@@ -13,8 +13,8 @@ ROOT = Path(__file__).parent.parent
 BASE = os.environ.get("E2E_URL", f"http://localhost:{os.environ.get('PORT', '8800')}").rstrip("/")
 API = f"{BASE}/api/v1"
 MB = 1024 * 1024
-WORKERS = ["worker1", "worker2", "worker3", "worker4"]
-RACKS = {"worker1": "rack1", "worker2": "rack1", "worker3": "rack2", "worker4": "rack2"}
+WORKERS = [f"worker{i}" for i in range(1, 7)]
+RACKS = {w: f"rack{i // 2 + 1}" for i, w in enumerate(WORKERS)}
 USERS = {"alice": "alice123", "bob": "bob123"}
 ADMIN = (os.environ.get("E2E_ADMIN_USER", "admin"), os.environ.get("E2E_ADMIN_PASSWORD", "admin123"))
 INTERNAL = {"X-Internal-Token": os.environ.get("INTERNAL_TOKEN", "change-me-internal-secret")}
@@ -55,7 +55,7 @@ def wait_for(predicate, timeout: float = 90, what: str = "condition") -> dict:
 
 
 def healthy(s: dict) -> bool:
-    return (s["workers_alive"] == 4 and s["replication_factor_maintained"]
+    return (s["workers_alive"] == len(WORKERS) and s["replication_factor_maintained"]
             and s["corrupt_replicas"] == 0 and s["chunks"]["over_replicated"] == 0)
 
 

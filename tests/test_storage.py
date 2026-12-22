@@ -307,6 +307,163 @@ def test_too_many_transfers_are_turned_away(fleet, monkeypatch):
     asyncio.run(run())
 
 
+@pytest.fixture
+def ec(fleet, monkeypatch):
+    """Erasure coding 3+2 on 6 workers in 3 racks."""
+    monkeypatch.setattr(config, "EC_DATA", 3)
+    monkeypatch.setattr(config, "EC_PARITY", 2)
+    monkeypatch.setattr(config, "TIERING", True)
+    for i in range(1, 7):
+        w = f"worker{i}"
+        fleet.disks.setdefault(w, {})
+        fleet.quarantined.setdefault(w, {})
+        _db.upsert_worker(w, f"http://{w}", f"rack{(i + 1) // 2}")
+    return fleet
+
+
+def stripes(obj):
+    out = {}
+    for c in _db.object_chunks(obj["id"]):
+        out.setdefault(c["stripe"], []).append(c)
+    return out
+
+
+def check_layout(obj):
+    """Every stripe has all its blocks, on different workers, at most 2 in a rack."""
+    for s, blocks in stripes(obj).items():
+        assert s is not None
+        held = [storage.available(c["replicas"]) for c in blocks]
+        assert [len(h) for h in held] == [1] * (blocks[0]["k"] + 2)
+        assert len({h[0]["worker_id"] for h in held}) == len(held)
+        racks = [h[0]["rack"] for h in held]
+        assert max(map(racks.count, racks)) <= 2
+
+
+@pytest.mark.parametrize("size", [0, 1, 1000, 3000, 3001, 25_500])
+def test_erasure_round_trip(ec, size):
+    data = os.urandom(size)
+
+    async def run():
+        obj = await put(data, storage_class="erasure")
+        assert await get(obj) == data and obj["num_chunks"] == -(-size // 1000) and obj["checksum"] == hashlib.sha256(data).hexdigest()
+        if size > 1500:
+            assert await get(obj, 900, 1500) == data[900:1501]
+        check_layout(obj)
+        await storage.delete_object(obj, None)
+        assert ec.files() == 0
+    asyncio.run(run())
+
+
+def test_erasure_survives_any_two_workers_and_repairs(ec):
+    async def run():
+        data = os.urandom(20_000)
+        obj = await put(data, storage_class="erasure")
+        for a in range(1, 7):
+            for b in range(a + 1, 7):
+                kill(ec, f"worker{a}"), kill(ec, f"worker{b}")
+                assert await get(obj) == data, (a, b)
+                assert await get(obj, 1234, 5678) == data[1234:5679]
+                ec.down.clear()
+                _db.execute("UPDATE workers SET status = 'alive'")
+        kill(ec, "worker3")
+        await maintenance._repair()
+        check_layout(obj)
+        ec.down.clear()
+        _db.execute("UPDATE workers SET status = 'alive'")
+        await maintenance._repair()
+        check_layout(obj)
+        assert ec.files() == len(_db.object_chunks(obj["id"])) and await get(obj) == data
+        for w in ("worker1", "worker2", "worker3"):
+            kill(ec, w)
+        with pytest.raises(storage.StorageError):
+            await get(obj)
+        assert _db.summary()["chunks"]["unavailable"] > 0
+        ec.down.clear()
+        _db.execute("UPDATE workers SET status = 'alive'")
+        assert _db.summary()["chunks"] == {"healthy": 20, "under_replicated": 0, "unavailable": 0, "over_replicated": 0}
+        assert _db.summary()["can_lose"] == {2: 20}
+    asyncio.run(run())
+
+
+def test_erasure_repairs_corrupt_blocks_in_place(ec):
+    async def run():
+        data = os.urandom(3000)
+        obj = await put(data, storage_class="erasure")
+        blocks = _db.object_chunks(obj["id"])
+        for c in (blocks[0], blocks[4]):  # a data block and a parity block
+            ec.disks[c["replicas"][0]["worker_id"]][c["id"]] = b"garbage"
+        assert await get(obj) == data
+        for w in ec.disks:
+            await maintenance.reconcile_worker(w, "scrub")
+        assert _db.summary()["corrupt"] == 2
+        await maintenance._repair()
+        await maintenance._repair()
+        check_layout(obj)
+        assert _db.summary()["corrupt"] == 0 and ec.files() == 5 and await get(obj) == data
+    asyncio.run(run())
+
+
+def test_erasure_upload_with_a_failing_worker_is_completed_later(ec):
+    async def run():
+        ec.down = {"worker5", "worker6"}
+        data = os.urandom(7000)
+        obj = await put(data, storage_class="erasure")  # 4 of 5 blocks are enough to accept it
+        assert await get(obj) == data and _db.summary()["chunks"]["under_replicated"] > 0
+        ec.down.clear()
+        await maintenance._repair()
+        check_layout(obj)
+        ec.down = {"worker4", "worker5", "worker6"}
+        before = ec.files()
+        with pytest.raises(storage.StorageError):
+            await put(data, storage_class="erasure")
+        ec.down.clear()
+        assert ec.files() == before
+    asyncio.run(run())
+
+
+def test_changing_the_class_keeps_the_data_readable(ec):
+    async def run():
+        data = os.urandom(8500)
+        obj = await put(data)
+        reading = await storage.open_object(obj)
+        first = await anext(reading)
+        before = {c["id"] for c in _db.object_chunks(obj["id"])}
+        assert await storage.to_erasure(obj["id"], asyncio.Lock())
+        obj = _db.get_object(obj["id"])
+        assert obj["storage_class"] == "erasure" and before < {c["id"] for c in _db.object_chunks(obj["id"])}
+        check_layout(obj)
+        assert ec.files() == 9 + 3 * 2 and await get(obj) == data
+        assert first + b"".join([b async for b in reading]) == data, "a download running during the change is not disturbed"
+        assert not [e for e in _db.list_events() if e["type"] == "replica_missing"]
+        kill(ec, "worker1")
+        assert not await storage.to_replicated(obj["id"], asyncio.Lock()) or copies(obj) == [2] * 9
+        ec.down.clear()
+        _db.execute("UPDATE workers SET status = 'alive'")
+        assert await storage.to_replicated(obj["id"], asyncio.Lock())
+        await maintenance._repair()
+        assert copies(obj) == [2] * 9 and ec.files() == 18 and await get(obj) == data
+    asyncio.run(run())
+
+
+def test_cold_objects_are_erasure_coded_and_hot_ones_replicated(ec, monkeypatch):
+    monkeypatch.setattr(config, "TIER_MIN_SIZE", 1000)
+
+    async def run():
+        cold, read, pinned = await put(b"c" * 5000), await put(b"r" * 5000), await put(b"p" * 5000, storage_class="replicated")
+        small = await put(b"s")
+        _db.execute("UPDATE objects SET touched = 0")
+        await get(read)
+        kind = lambda o: _db.get_object(o["id"])["storage_class"]  # noqa: E731
+        await maintenance._tier_pass()
+        assert [kind(o) for o in (cold, read, pinned, small)] == ["erasure", "replicated", "replicated", "replicated"]
+        for _ in range(3):
+            assert await get(cold) == b"c" * 5000
+        await maintenance._tier_pass()
+        await maintenance._repair()
+        assert kind(cold) == "replicated" and copies(cold) == [2] * 5 and await get(cold) == b"c" * 5000
+    asyncio.run(run())
+
+
 def test_checking_a_big_object_is_fast(fleet):
     """Regression: the time grew with the square of the object's size (26 s for 2000 chunks)."""
     async def run():
@@ -315,7 +472,7 @@ def test_checking_a_big_object_is_fast(fleet):
         sha = hashlib.sha256(b"c").hexdigest()
         ids = [chunk_id(oid, i) for i in range(4000)]
         fleet.disks["worker1"] = dict.fromkeys(ids, b"c")
-        _db.finish_object(oid, storage.Stored([storage.StoredChunk(c, 1, sha, ["worker1", "worker2"]) for c in ids], 4000), "e")
+        _db.finish_object(oid, storage.Stored([storage.StoredChunk(c, 1, 1, sha, ["worker1", "worker2"]) for c in ids], 4000), "e")
         start = time.perf_counter()
         report = await maintenance.reconcile_worker("worker1", "scrub")
         assert report["verified"] == 4000 and time.perf_counter() - start < 5

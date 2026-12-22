@@ -11,6 +11,8 @@ from . import config
 
 disable_created_metrics()
 EVENTS = Counter("objstore_events_total", "Cluster events", ["type"])
+for _type in ("worker_dead", "corruption_detected", "re_replicated", "trimmed", "data_lost", "storage_class_changed"):
+    EVENTS.labels(_type)  # start at 0, so the first event shows up as an increase
 BYTES = Counter("objstore_object_bytes_total", "Object bytes received and sent", ["direction"])
 REQUESTS = Counter("objstore_http_requests_total", "HTTP requests", ["api", "method", "status"])
 LATENCY = Histogram("objstore_http_request_seconds", "Time until the last byte was sent", ["api", "method"],
@@ -21,6 +23,8 @@ SCRUBBED = Counter("objstore_scrubbed_chunks_total", "Chunk copies verified by s
 
 TRANSFERS = Gauge("objstore_transfers", "Uploads and downloads running now")
 REJECTED = Counter("objstore_transfers_rejected_total", "Transfers turned away with 503 because too many were running")
+
+DEGRADED_READS = Counter("objstore_degraded_reads_total", "Chunks computed from the rest of their stripe during a download")
 
 router = APIRouter(tags=["metrics"], include_in_schema=False)
 
@@ -37,10 +41,19 @@ class _Cluster:
         yield GaugeMetricFamily("objstore_objects", "Complete objects", value=s["objects"])
         yield GaugeMetricFamily("objstore_logical_bytes", "Size of all complete objects", value=s["bytes"])
         yield GaugeMetricFamily("objstore_corrupt_copies", "Copies marked corrupt", value=s["corrupt"])
-        chunks = GaugeMetricFamily("objstore_chunks", "Chunks by number of available copies", labels=["copies"])
-        for copies, n in s["histogram"].items():
-            chunks.add_metric([str(copies)], n)
+        yield GaugeMetricFamily("objstore_stored_bytes", "Bytes on disk for them, with copies and parity", value=s["stored_bytes"])
+        chunks = GaugeMetricFamily("objstore_chunks", "Chunks by state", labels=["state"])
+        for state, n in s["chunks"].items():
+            chunks.add_metric([state], n)
         yield chunks
+        spare = GaugeMetricFamily("objstore_chunks_can_lose", "Chunks by how many more workers they survive", labels=["workers"])
+        for n in {0, 1, *s["can_lose"]} - {-1}:
+            spare.add_metric([str(n)], s["can_lose"].get(n, 0))
+        yield spare
+        classes = GaugeMetricFamily("objstore_class_bytes", "Object bytes by storage class", labels=["storage_class"])
+        for name in ("replicated", "erasure"):
+            classes.add_metric([name], s["classes"].get(name, {"bytes": 0})["bytes"])
+        yield classes
         up = GaugeMetricFamily("objstore_worker_up", "1 if the worker is alive", labels=["worker", "rack"])
         free = GaugeMetricFamily("objstore_worker_free_bytes", "Free bytes reported by the worker", labels=["worker", "rack"])
         copies = GaugeMetricFamily("objstore_worker_chunk_copies", "Good chunk copies on the worker", labels=["worker", "rack"])

@@ -1,7 +1,7 @@
 from collections import Counter
 from itertools import combinations
 
-from app.placement import Node, choose_victims, choose_workers, read_order
+from app.placement import Node, assign_stripe, choose_victims, choose_workers, read_order
 
 
 def cluster(n=4, **kw):
@@ -69,3 +69,12 @@ def test_read_order():
     assert read_order(["b", "a"], 0) == ["a", "b"]
     assert read_order(["b", "a"], 1) == ["b", "a"]
     assert read_order([], 5) == []
+
+
+def test_assign_stripe_uses_every_worker_once_and_spreads_racks():
+    n = {i: Node(f"w{i}", rack=f"r{i // 2}") for i in range(6)}
+    kept = assign_stripe([[n[0], n[1]], [n[0], n[2]], [n[0], n[4]]])
+    assert len({k.id for k in kept}) == 3 and len({k.rack for k in kept}) == 3
+    # three chunks on the same two workers: one of them has to move
+    kept = assign_stripe([[n[0], n[1]]] * 3)
+    assert kept.count(None) == 1

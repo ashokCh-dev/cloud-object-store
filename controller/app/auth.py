@@ -22,7 +22,7 @@ from fastapi import APIRouter, Depends, Form, Header, Request
 from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordBearer
 
-from . import config, db
+from . import config, crypto, db
 from .errors import api_error
 from .security import InvalidToken, Principal, create_token, decode_token, hash_password, parse_users, verify_password
 
@@ -175,3 +175,25 @@ def me(user: Principal = Depends(current_user)) -> dict:
 def auth_config() -> dict:
     return {"auth_enabled": config.AUTH_ENABLED, "token_url": "/api/v1/auth/token",
             "grant_types": ["password", "client_credentials"], "token_lifetime_seconds": int(config.JWT_TTL)}
+
+
+# ---------------------------------------------------------------- S3 access keys
+
+@router.post("/s3-keys", status_code=201, summary="Create an S3 access key (the secret is shown only once)")
+def create_s3_key(user: Principal = Depends(current_user)) -> dict:
+    if not config.AUTH_ENABLED:
+        raise api_error(409, "auth_disabled", "S3 access keys belong to accounts; enable authentication first")
+    access_key, secret = "OS" + secrets.token_hex(9).upper(), secrets.token_urlsafe(30)
+    db.add_s3_key(access_key, crypto.wrap(secret.encode(), access_key), user.username)
+    return {"access_key": access_key, "secret_key": secret, "username": user.username}
+
+
+@router.get("/s3-keys", summary="Your S3 access keys (without secrets)")
+def my_s3_keys(user: Principal = Depends(current_user)) -> dict:
+    return {"keys": [dict(k) for k in db.list_s3_keys(user.username)]}
+
+
+@router.delete("/s3-keys/{access_key}", status_code=204)
+def delete_s3_key(access_key: str, user: Principal = Depends(current_user)) -> None:
+    if not db.delete_s3_key(access_key, user.username):
+        raise api_error(404, "key_not_found", f"you have no access key {access_key}")

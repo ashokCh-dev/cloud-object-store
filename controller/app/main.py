@@ -7,7 +7,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 
-from . import api_cluster, api_internal, api_public, auth, config, db, errors, maintenance, workers
+from . import api_cluster, api_internal, api_public, api_uploads, auth, config, crypto, db, errors, maintenance, metrics, s3, workers
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -16,7 +16,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 # Heartbeats, healthchecks and the web console's read-only polling arrive every few seconds;
 # keep them out of the access log (failed requests are still logged).
 _QUIET = re.compile(
-    r'"(POST /internal/workers/heartbeat|GET /health'
+    r'"(POST /internal/workers/heartbeat|GET /health|GET /metrics\S*'
     r'|GET /api/v1/cluster/(status|events)\S*|GET /api/v1/objects(\?\S*)?|GET /api/v1/objects/[^/ ]+/metadata) HTTP/[\d.]+" 200'
 )
 logging.getLogger("uvicorn.access").addFilter(lambda r: not _QUIET.search(r.getMessage()))
@@ -25,6 +25,7 @@ logging.getLogger("uvicorn.access").addFilter(lambda r: not _QUIET.search(r.getM
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init()
+    crypto.init()
     auth.init()
     await workers.start()
     await maintenance.start()
@@ -34,12 +35,42 @@ async def lifespan(app: FastAPI):
     db.close()
 
 
-app = FastAPI(title="Mini Object Store — Controller", version="0.5.0", lifespan=lifespan)
+class CloseIfBodyNotSent:
+    """A client using 'Expect: 100-continue' (curl, the AWS SDKs) keeps its body when the answer comes first.
+    The connection would then still be waiting for that body, and take the next request for it."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or (b"expect", b"100-continue") not in scope["headers"]:
+            return await self.app(scope, receive, send)
+        asked = False
+
+        async def receiving():
+            nonlocal asked
+            asked = True  # this is what makes uvicorn send "100 Continue"
+            return await receive()
+
+        async def sending(message):
+            if message["type"] == "http.response.start" and not asked:
+                message = {**message, "headers": [*message["headers"], (b"connection", b"close")]}
+            await send(message)
+
+        await self.app(scope, receiving, sending)
+
+
+app = FastAPI(title="Mini Object Store — Controller", version="1.0.0", lifespan=lifespan)
 errors.install(app)
 app.include_router(auth.router)
 app.include_router(api_public.router)
+app.include_router(api_uploads.router)
 app.include_router(api_cluster.router)
+app.include_router(metrics.router)
 app.include_router(api_internal.router)
+app.add_middleware(s3.Dispatch)  # requests with an AWS signature go to the S3 API
+app.add_middleware(metrics.Middleware)
+app.add_middleware(CloseIfBodyNotSent)  # outermost: also covers S3 responses
 
 
 @app.get("/", include_in_schema=False)
@@ -56,4 +87,5 @@ def health() -> dict:
         "chunk_size": config.CHUNK_SIZE,
         "replication_factor": config.REPLICATION_FACTOR,
         "auth_enabled": config.AUTH_ENABLED,
+        "encryption": config.ENCRYPTION,
     }

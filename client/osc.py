@@ -13,12 +13,19 @@ Authentication: log in once with `osc login` (OAuth2 password grant). The JWT ac
 token is kept in $OSC_TOKEN_FILE (default /tmp/osc-token.json, so each client container
 has its own login). Alternatively set OSC_USERNAME and OSC_PASSWORD: osc then logs in by
 itself (OAuth2 client_credentials grant) whenever it has no valid token.
+
+Files over 16 MB are sent in parts. If an upload or download is interrupted, run the same
+command again and it continues where it stopped. With TLS and your own certificate authority,
+set OSC_CA to the CA certificate.
 """
 import hashlib
 import json
 import os
+import ssl
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 import httpx
@@ -27,6 +34,14 @@ import typer
 CONTROLLER_URL = os.environ.get("CONTROLLER_URL", "http://localhost:8000").rstrip("/")
 API = f"{CONTROLLER_URL}/api/v1"
 TOKEN_FILE = os.environ.get("OSC_TOKEN_FILE", "/tmp/osc-token.json")
+STATE_DIR = os.environ.get("OSC_STATE_DIR", os.path.dirname(TOKEN_FILE) or ".")
+VERIFY = ssl.create_default_context(cafile=os.environ["OSC_CA"]) if os.environ.get("OSC_CA") else True
+
+MB = 1024 * 1024
+PART_SIZE = 8 * MB  # grows for files that would need more than 10,000 parts
+RESUMABLE_FROM = 16 * MB
+PARALLEL = 4
+ATTEMPTS = 6
 
 app = typer.Typer(
     help="Client for the Mini Distributed Cloud Object Store.",
@@ -68,7 +83,7 @@ def auth_headers() -> dict[str, str]:
 
 def get_token(data: dict, auth: tuple[str, str] | None = None) -> httpx.Response:
     try:
-        return httpx.post(f"{API}/auth/token", data=data, auth=auth, timeout=30)
+        return httpx.post(f"{API}/auth/token", data=data, auth=auth, timeout=30, verify=VERIFY)
     except httpx.HTTPError as e:
         fail(f"controller unreachable at {CONTROLLER_URL}: {e}")
 
@@ -92,11 +107,11 @@ def ensure_token() -> None:
 
 
 def request(method: str, path: str, **kwargs) -> httpx.Response:
-    timeout = kwargs.pop("timeout", 60)
+    timeout, headers = kwargs.pop("timeout", 60), kwargs.pop("headers", {})
     ensure_token()
     for attempt in range(2):
         try:
-            r = httpx.request(method, f"{API}{path}", timeout=timeout, headers=auth_headers(), **kwargs)
+            r = httpx.request(method, f"{API}{path}", timeout=timeout, headers={**auth_headers(), **headers}, verify=VERIFY, **kwargs)
         except httpx.HTTPError as e:
             fail(f"controller unreachable at {CONTROLLER_URL}: {e}")
         if r.status_code == 401 and attempt == 0 and auto_login():
@@ -160,11 +175,15 @@ def print_metadata(m: dict) -> None:
     typer.echo(f"Name           {m['name']}")
     typer.echo(f"Size           {m['size']} bytes ({human_size(m['size'])})")
     typer.echo(f"Content type   {m['content_type']}")
-    typer.echo(f"Checksum       sha256:{m['checksum']}")
+    kind = {"client": " (declared by the client)", "composite": " (of the parts' checksums)"}.get(m["checksum_type"], "")
+    typer.echo(f"Checksum       sha256:{m['checksum']}{kind}")
+    typer.echo(f"Encrypted      {'yes' if m['encrypted'] else 'no'}")
     typer.echo(f"Chunks         {m['num_chunks']} x {human_size(m['chunk_size'])} max")
     typer.echo(f"Created        {m['created_at']}")
     typer.echo(f"Modified       {m['modified_at']}")
     typer.echo(f"Owner          {m.get('owner') or '-'}")
+    if m["bucket"]:
+        typer.echo(f"S3 location    s3://{m['bucket']}/{m['key']}")
     if m["custom_metadata"]:
         typer.echo("Custom metadata")
         width = max(len(k) for k in m["custom_metadata"])
@@ -175,7 +194,8 @@ def print_metadata(m: dict) -> None:
 
 
 def print_chunks(m: dict) -> None:
-    typer.echo(f"{m['name']}  ({m['size']} bytes, {m['num_chunks']} chunks, replication factor 2)")
+    rf = m["replication_factor"]
+    typer.echo(f"{m['name']}  ({m['size']} bytes, {m['num_chunks']} chunks, replication factor {rf})")
     typer.echo(f"{'#':>3}  {'chunk id':<44} {'size':>9}  {'sha256':<12}  copies (* = read first)")
     for c in m["chunks"]:
         copies = []
@@ -184,13 +204,142 @@ def print_chunks(m: dict) -> None:
             label = r["worker_id"] if good else f"{r['worker_id']}({r['state']},{r['worker_status']})"
             copies.append(("*" if i == 0 and good else " ") + color_state(label, good))
         n_good = sum(r["state"] == "ok" and r["worker_status"] == "alive" for r in c["replicas"])
-        flag = "" if n_good == 2 else color_state(f"  <- {n_good} available", False)
+        flag = "" if n_good == rf else color_state(f"  <- {n_good} available", False)
         typer.echo(f"{c['index']:>3}  {c['id']:<44} {c['size']:>9}  {c['checksum'][:12]}  {'  '.join(copies)}{flag}")
     per_worker: dict[str, int] = {}
     for c in m["chunks"]:
         for r in c["replicas"]:
             per_worker[r["worker_id"]] = per_worker.get(r["worker_id"], 0) + 1
     typer.echo("copies per worker: " + ", ".join(f"{w}={n}" for w, n in sorted(per_worker.items())))
+
+
+# ---------------------------------------------------------------- big transfers
+
+def progress(what: str, done: int, total: int) -> None:
+    if sys.stderr.isatty() and not state["json"]:
+        end = "\n" if done >= total else ""
+        typer.echo(f"\r{what} {human_size(done)} of {human_size(total)} ({100 * done // max(total, 1)}%)  {end}", nl=False, err=True)
+
+
+def pause(attempt: int, r: httpx.Response | None = None) -> None:
+    """Exponential backoff, or whatever the server asked for."""
+    try:
+        time.sleep(float(r.headers["retry-after"]))
+    except (AttributeError, KeyError, ValueError):
+        time.sleep(min(10, 0.5 * 2 ** attempt))
+
+
+def read_part(path: str, number: int, part_size: int) -> bytes:
+    with open(path, "rb") as f:
+        f.seek((number - 1) * part_size)
+        return f.read(part_size)
+
+
+def file_sha256(path: str) -> str:
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def resumable_upload(path: str, content_type: str | None, custom: dict) -> dict:
+    """Send a file in parallel parts. The upload id is remembered until it is finished."""
+    st = os.stat(path)
+    part_size = max(PART_SIZE, -(-st.st_size // 10_000 // MB) * MB)
+    count = -(-st.st_size // part_size)
+    ensure_token()
+    me = (load_token() or {}).get("username")
+    fingerprint = json.dumps([CONTROLLER_URL, me, os.path.abspath(path), st.st_size, st.st_mtime_ns, content_type, custom])
+    memo = os.path.join(STATE_DIR, f"osc-upload-{hashlib.sha256(fingerprint.encode()).hexdigest()[:16]}")
+    upload_id, there = None, {}
+    if os.path.exists(memo):
+        with open(memo) as f:
+            upload_id = f.read().strip()
+        r = request("GET", f"/uploads/{upload_id}")
+        if r.status_code == 200:
+            there = {p["part"]: p["sha256"] for p in r.json()["parts"]}
+        else:  # finished, aborted or expired
+            check(r, 404)
+            upload_id = None
+    if upload_id is None:
+        body = {"name": os.path.basename(path), "content_type": content_type, "metadata": custom}
+        upload_id = check(request("POST", "/uploads", json=body), 201).json()["upload_id"]
+        with open(memo, "w") as f:
+            f.write(upload_id)
+    elif there and not state["json"]:
+        typer.echo(f"continuing the upload: {len(there)} of {count} parts are already stored", err=True)
+
+    lock, done, stop = threading.Lock(), 0, threading.Event()
+
+    def send(number: int) -> None:
+        nonlocal done
+        data = read_part(path, number, part_size)
+        digest = hashlib.sha256(data).hexdigest()
+        for attempt in range(ATTEMPTS):
+            if there.get(number) == digest:
+                break
+            if stop.is_set():
+                return
+            r = None
+            try:
+                r = httpx.put(f"{API}/uploads/{upload_id}/parts/{number}", content=data, timeout=300, verify=VERIFY,
+                              headers={**auth_headers(), "X-Part-SHA256": digest})
+                if r.status_code == 200:
+                    break
+                if r.status_code < 500 and not (r.status_code == 401 and auto_login()):
+                    check(r, 200)
+            except httpx.HTTPError as e:
+                if attempt == ATTEMPTS - 1:
+                    fail(f"part {number} could not be sent ({e!r}); run the same command again to continue")
+            else:
+                if attempt == ATTEMPTS - 1:
+                    check(r, 200)
+            pause(attempt, r)
+        with lock:
+            done += len(data)
+            progress("uploading", done, st.st_size)
+
+    with ThreadPoolExecutor(PARALLEL + 1) as pool:
+        whole = pool.submit(file_sha256, path)
+        parts = [pool.submit(send, n) for n in range(1, count + 1)]
+        try:
+            for p in parts:
+                p.result()
+        except BaseException:
+            stop.set()
+            pool.shutdown(cancel_futures=True)
+            raise
+        sha = whole.result()
+    m = check(request("POST", f"/uploads/{upload_id}/complete", json={"sha256": sha}, timeout=600), 201).json()
+    os.remove(memo)
+    return m
+
+
+def fetch_to(tmp: str, object_id: str, size: int, etag: str) -> None:
+    """Fill the file up to size, continuing after the bytes it already has and after dropped connections."""
+    attempt = 0
+    while (have := os.path.getsize(tmp) if os.path.exists(tmp) else 0) < size or not os.path.exists(tmp):
+        ensure_token()
+        headers = {**auth_headers(), **({"Range": f"bytes={have}-", "If-Range": etag} if have else {})}
+        r, got, reason = None, 0, ""
+        try:
+            with httpx.stream("GET", f"{API}/objects/{object_id}", timeout=60, headers=headers, verify=VERIFY) as r:
+                if r.status_code not in (200, 206):
+                    r.read()
+                    if r.status_code != 503 or r.json().get("error") != "slow_down":
+                        check(r, 200, 206)
+                    reason = "the server is busy"
+                else:
+                    with open(tmp, "ab" if r.status_code == 206 else "wb") as f:
+                        for block in r.iter_bytes():
+                            f.write(block)
+                            got += len(block)
+                            progress("downloading", have + got, size)
+        except httpx.HTTPError as e:
+            reason = str(e) or repr(e)
+        attempt = 0 if got else attempt + 1
+        if attempt >= ATTEMPTS:
+            fail(f"download interrupted at byte {have} of {size} ({reason}); run the same command again to continue")
+        if reason:
+            pause(attempt, r)
 
 
 # ---------------------------------------------------------------- commands
@@ -246,7 +395,7 @@ def whoami() -> None:
 def health() -> None:
     """Check that the controller is up."""
     try:
-        r = httpx.get(f"{CONTROLLER_URL}/health", timeout=5)
+        r = httpx.get(f"{CONTROLLER_URL}/health", timeout=5, verify=VERIFY)
     except httpx.HTTPError as e:
         fail(f"controller unreachable at {CONTROLLER_URL}: {e}")
     if not emit(r.json()):
@@ -261,14 +410,18 @@ def upload(
     show_chunks: bool = typer.Option(False, "--chunks", help="Also print where each chunk was stored"),
     quiet: bool = typer.Option(False, "--quiet", "-q", help="Print only the new object id (for scripts)"),
 ) -> None:
-    """Upload a file (POST /api/v1/objects)."""
+    """Upload a file. Big files go in parts and can be continued after an interruption."""
     if not os.path.isfile(path):
         fail(f"no such file: {path}")
-    data = {"metadata": json.dumps(parse_pairs(meta))} if meta else {}
-    with open(path, "rb") as f:
-        files = {"file": (os.path.basename(path), f, content_type) if content_type else (os.path.basename(path), f)}
-        r = check(request("POST", "/objects", files=files, data=data, timeout=600), 201)
-    m = r.json()
+    custom = parse_pairs(meta)
+    if os.path.getsize(path) > RESUMABLE_FROM:
+        m = resumable_upload(path, content_type, custom)
+    else:
+        with open(path, "rb") as f:
+            name = os.path.basename(path)
+            files = {"file": (name, f, content_type) if content_type else (name, f)}
+            data = {"metadata": json.dumps(custom)} if custom else {}
+            m = check(request("POST", "/objects", files=files, data=data, timeout=600), 201).json()
     if quiet:
         typer.echo(m["id"])
         return
@@ -285,42 +438,29 @@ def download(
     object_id: str,
     output: Optional[str] = typer.Option(None, "--output", "-o", help="Where to save (default: original name)"),
 ) -> None:
-    """Download an object (GET /api/v1/objects/{id}) and verify its sha256."""
+    """Download an object and verify its sha256. Continues an interrupted download of the same object."""
+    m = check(request("GET", f"/objects/{object_id}/metadata"), 200).json()
+    name, size, etag = output or os.path.basename(m["name"]) or object_id, m["size"], f'"{m["etag"]}"'
+    # The ETag in the file name means a leftover is only continued if it is of the same data.
+    tmp = f"{name}.{hashlib.sha256((object_id + etag).encode()).hexdigest()[:8]}.part"
+    resumed = have = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+    fetch_to(tmp, object_id, size, etag)
     h = hashlib.sha256()
-    received = 0
-    ensure_token()  # streams cannot be retried, so renew an expired token first
-    try:
-        with httpx.stream("GET", f"{API}/objects/{object_id}", timeout=600, headers=auth_headers()) as r:
-            if r.status_code != 200:
-                r.read()
-                check(r, 200)
-            expected_size = int(r.headers.get("content-length", -1))
-            expected_sum = r.headers.get("etag", "").strip('"')
-            name = output or object_id
-            cd = r.headers.get("content-disposition", "")
-            if output is None and 'filename="' in cd:
-                name = os.path.basename(cd.split('filename="', 1)[1].split('"', 1)[0]) or object_id
-            tmp = f"{name}.part"
-            with open(tmp, "wb") as f:
-                for block in r.iter_bytes():
-                    f.write(block)
-                    h.update(block)
-                    received += len(block)
-    except httpx.HTTPError as e:
-        if "tmp" in locals() and os.path.exists(tmp):
-            os.remove(tmp)
-        fail(f"download interrupted after {received} bytes ({e}); the server could not read every chunk")
-    if received != expected_size:
+    with open(tmp, "rb") as f:
+        while block := f.read(MB):
+            h.update(block)
+    verified = m["checksum_type"] != "composite"
+    if verified and h.hexdigest() != m["checksum"]:
         os.remove(tmp)
-        fail(f"incomplete download: {received} of {expected_size} bytes")
-    if h.hexdigest() != expected_sum:
-        os.remove(tmp)
-        fail(f"checksum mismatch: got {h.hexdigest()}, object checksum is {expected_sum}")
+        fail(f"checksum mismatch: got {h.hexdigest()}, object checksum is {m['checksum']}")
     os.replace(tmp, name)
-    result = {"object_id": object_id, "path": name, "bytes": received, "sha256": h.hexdigest(), "verified": True}
+    result = {"object_id": object_id, "path": name, "bytes": size, "sha256": h.hexdigest(), "verified": verified, "resumed_at": resumed}
     if not emit(result):
         typer.secho(f"downloaded {object_id} -> {name}", fg=typer.colors.GREEN)
-        typer.echo(f"  {received} bytes, sha256 {h.hexdigest()[:16]}... matches the object checksum")
+        if have:
+            typer.echo(f"  continued from byte {resumed}")
+        typer.echo(f"  {size} bytes, sha256 {h.hexdigest()[:16]}... " +
+                   ("matches the object checksum" if verified else "(every chunk was verified by the server)"))
 
 
 @app.command()
@@ -392,11 +532,13 @@ def status() -> None:
         return
     c = s["chunks"]
     rf_ok = s["replication_factor_maintained"]
-    typer.echo(f"{'worker':<9} {'status':<7} {'copies':>6}  {'last heartbeat':>14}")
+    width = max([9, *(len(w["id"]) for w in s["workers"])])
+    typer.echo(f"{'worker':<{width}} {'rack':<10} {'status':<7} {'copies':>6}  {'free':>10}  {'last heartbeat':>14}")
     for w in s["workers"]:
         label = color_state(w["status"].ljust(7), w["status"] == "alive")
-        typer.echo(f"{w['id']:<9} {label} {w['chunk_copies']:>6}  {w['seconds_since_heartbeat']:>12.1f}s")
-    typer.echo(f"workers alive: {s['workers_alive']}/{s['workers_total']}   objects: {s['objects']}   chunks: {c['total']}")
+        free = human_size(w["disk_free_bytes"]) if w["disk_free_bytes"] is not None else "?"
+        typer.echo(f"{w['id']:<{width}} {w['rack'][:10] or '-':<10} {label} {w['chunk_copies']:>6}  {free:>10}  {w['seconds_since_heartbeat']:>13.1f}s")
+    typer.echo(f"workers alive: {s['workers_alive']}/{s['workers_total']}   objects: {s['objects']} ({human_size(s['logical_bytes'])})   chunks: {c['total']}")
     typer.echo(f"chunks: {c['healthy']} healthy, {c['under_replicated']} under-replicated, "
                f"{c['unavailable']} unavailable, {c['over_replicated']} over-replicated; "
                f"corrupt copies: {s['corrupt_replicas']}")
@@ -425,7 +567,8 @@ def scrub() -> None:
         return
     for w in r["workers"]:
         typer.echo(f"{w['worker_id']}: {w['chunks_on_worker']} chunks checked, {w['verified']} intact, "
-                   f"{w['corrupt']} corrupt, {w['missing']} missing, {w['orphans_removed']} orphans removed")
+                   f"{w['corrupt']} corrupt, {w['missing']} missing, {w['orphans_removed']} leftovers removed, "
+                   f"{w['quarantined']} unknown chunks set aside")
     rep = r["repair"]
     typer.echo(f"repair: {rep['corrupt_copies_removed']} corrupt copies removed, {rep['copies_created']} copies created, "
                f"{rep['extra_copies_removed']} extra copies removed ({r['seconds']}s)")
@@ -456,6 +599,49 @@ def wait(
         if time.time() - start > timeout:
             fail(f"timed out after {timeout:.0f}s waiting for the cluster state")
         time.sleep(0.5)
+
+
+@app.command()
+def uploads(abort: Optional[str] = typer.Option(None, "--abort", help="Abort this unfinished upload")) -> None:
+    """List unfinished uploads, or abort one."""
+    if abort:
+        check(request("DELETE", f"/uploads/{abort}"), 204)
+        if not emit({"upload_id": abort, "aborted": True}):
+            typer.echo(f"aborted {abort}")
+        return
+    body = check(request("GET", "/uploads"), 200).json()
+    if not emit(body):
+        for u in body["uploads"]:
+            typer.echo(f"{u['upload_id']}  {u['created_at'][:19]}  {u['name']}")
+        if not body["uploads"]:
+            typer.echo("no unfinished uploads")
+
+
+@app.command("s3-key")
+def s3_key(delete: Optional[str] = typer.Option(None, "--delete", help="Delete this access key"),
+           list_: bool = typer.Option(False, "--list", help="List your access keys instead of making one")) -> None:
+    """Create an access key for S3 tools (aws, boto3, rclone)."""
+    if delete:
+        check(request("DELETE", f"/auth/s3-keys/{delete}"), 204)
+        typer.echo(f"deleted {delete}")
+    elif list_:
+        body = check(request("GET", "/auth/s3-keys"), 200).json()
+        if not emit(body):
+            for k in body["keys"]:
+                typer.echo(f"{k['access_key']}  {k['created_at'][:19]}")
+    else:
+        k = check(request("POST", "/auth/s3-keys"), 201).json()
+        if not emit(k):
+            typer.echo(f"export AWS_ACCESS_KEY_ID={k['access_key']}\nexport AWS_SECRET_ACCESS_KEY={k['secret_key']}")
+            typer.secho("the secret is not shown again", err=True)
+
+
+@app.command("forget-worker")
+def forget_worker(worker_id: str) -> None:
+    """Remove a dead worker that will not come back (administrators)."""
+    body = check(request("DELETE", f"/cluster/workers/{worker_id}"), 200).json()
+    if not emit(body):
+        typer.echo(f"removed {worker_id} ({body['copies_forgotten']} copy records)")
 
 
 @app.command(hidden=True)

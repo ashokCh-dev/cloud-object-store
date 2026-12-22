@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Intentionally corrupt one stored copy of a chunk (spec §8 demo).
+# Intentionally corrupt one stored copy of a chunk (what a failing disk does).
 #
 #   scripts/corrupt_chunk.sh <object_id> [chunk_index=0] [copy=0]
 #
@@ -24,9 +24,9 @@ ENV=()
 read -r WORKER CHUNK_ID < <(docker compose exec -T "${ENV[@]}" client osc locate "$OBJECT_ID" --index "$INDEX" --position "$COPY")
 FILE=/data/chunks/$CHUNK_ID
 
-before=$(docker exec "$WORKER" sha256sum "$FILE" | cut -c1-16)
-docker exec "$WORKER" sh -c "printf 'CORRUPTED-BY-DEMO' | dd of=$FILE bs=1 seek=0 conv=notrunc 2>/dev/null"
-after=$(docker exec "$WORKER" sha256sum "$FILE" | cut -c1-16)
+before=$(docker compose exec -T "$WORKER" sha256sum "$FILE" | cut -c1-16)
+docker compose exec -T "$WORKER" sh -c "printf 'CORRUPTED-BY-DEMO' | dd of=$FILE bs=1 seek=0 conv=notrunc 2>/dev/null"
+after=$(docker compose exec -T "$WORKER" sha256sum "$FILE" | cut -c1-16)
 
 echo "corrupted copy $COPY of chunk $INDEX on $WORKER"
 echo "  file    $WORKER:$FILE"

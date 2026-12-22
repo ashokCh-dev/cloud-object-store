@@ -1,31 +1,50 @@
-"""SQLite metadata store for the controller (docs/DESIGN.md, Database).
+"""SQLite metadata store for the controller.
 
-One shared connection in WAL mode, guarded by a lock. Queries are short, so
-calling these functions straight from async handlers is acceptable.
+One shared connection in WAL mode, guarded by a lock, for short queries. Whole-table scans
+(maintenance, status) go through scan(), which uses its own read-only connection so they
+never hold up requests.
 """
+import asyncio
+import json
 import os
 import sqlite3
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from . import config
+from . import config, metrics
+from .chunking import seq_of
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
 CREATE TABLE IF NOT EXISTS objects (
-    id            TEXT PRIMARY KEY,               -- uuid4
-    name          TEXT NOT NULL,
-    size          INTEGER NOT NULL DEFAULT 0,
-    content_type  TEXT NOT NULL,
-    checksum      TEXT,                           -- sha256 hex of the whole object
-    num_chunks    INTEGER NOT NULL DEFAULT 0,
-    status        TEXT NOT NULL CHECK (status IN ('pending', 'complete', 'deleting')),
-    created_at    TEXT NOT NULL,                  -- ISO 8601 UTC
-    modified_at   TEXT NOT NULL,
-    owner         TEXT                            -- username of the uploader; NULL when auth is off
+    id             TEXT PRIMARY KEY,              -- uuid4
+    name           TEXT NOT NULL,
+    size           INTEGER NOT NULL DEFAULT 0,
+    content_type   TEXT NOT NULL,
+    checksum       TEXT,                          -- sha256 hex, see checksum_type
+    checksum_type  TEXT NOT NULL DEFAULT 'full',  -- full: computed here over the whole object
+                                                  -- client: whole object, declared by the uploader
+                                                  -- composite: sha256 over the parts' sha256 digests
+    etag           TEXT,
+    num_chunks     INTEGER NOT NULL DEFAULT 0,
+    status         TEXT NOT NULL CHECK (status IN ('pending', 'uploading', 'complete', 'deleting')),
+    created_at     TEXT NOT NULL,                 -- ISO 8601 UTC
+    modified_at    TEXT NOT NULL,
+    touched        REAL NOT NULL,                 -- unix time of the last upload activity
+    owner          TEXT,
+    bucket         TEXT REFERENCES buckets(name), -- NULL for objects made with the native API
+    key            TEXT,
+    data_key       BLOB,                          -- wrapped with the master key; NULL = not encrypted
+    next_seq       INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_objects_created ON objects(created_at);
+CREATE INDEX IF NOT EXISTS idx_objects_owner ON objects(owner);
+CREATE INDEX IF NOT EXISTS idx_objects_status ON objects(status) WHERE status <> 'complete';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_objects_key ON objects(bucket, key) WHERE status = 'complete' AND bucket IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS custom_metadata (
     object_id  TEXT NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
@@ -34,31 +53,50 @@ CREATE TABLE IF NOT EXISTS custom_metadata (
     PRIMARY KEY (object_id, key)
 );
 
-CREATE TABLE IF NOT EXISTS chunks (
-    id         TEXT PRIMARY KEY,                  -- "<object_id>-<idx:05d>"
+CREATE TABLE IF NOT EXISTS parts (                -- parts of resumable (multipart) uploads
     object_id  TEXT NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
-    idx        INTEGER NOT NULL,
+    part       INTEGER NOT NULL,
     size       INTEGER NOT NULL,
-    checksum   TEXT NOT NULL,                     -- sha256 hex; the authority for integrity
-    UNIQUE (object_id, idx)
+    sha256     TEXT NOT NULL,
+    md5        TEXT NOT NULL,
+    stored_at  TEXT NOT NULL,
+    PRIMARY KEY (object_id, part)
+);
+
+CREATE TABLE IF NOT EXISTS chunks (
+    id         TEXT PRIMARY KEY,                  -- "<object_id>-<seq:08d>"
+    object_id  TEXT NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
+    part       INTEGER NOT NULL,                  -- 0 unless uploaded in parts
+    idx        INTEGER NOT NULL,                  -- position inside the part
+    size       INTEGER NOT NULL,                  -- bytes of object data (before encryption)
+    checksum   TEXT NOT NULL,                     -- sha256 of the bytes as stored; the authority for integrity
+    UNIQUE (object_id, part, idx)
 );
 
 CREATE TABLE IF NOT EXISTS replicas (
     chunk_id   TEXT NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
     worker_id  TEXT NOT NULL,
     state      TEXT NOT NULL CHECK (state IN ('ok', 'corrupt')),
+    added_at   REAL NOT NULL,                     -- unix time; protects new copies from older listings
     PRIMARY KEY (chunk_id, worker_id)
 );
-CREATE INDEX IF NOT EXISTS idx_replicas_worker ON replicas(worker_id);
+CREATE INDEX IF NOT EXISTS idx_replicas_worker ON replicas(worker_id, chunk_id, state);
+
+CREATE TABLE IF NOT EXISTS tombstones (           -- deleted objects: leftover copies may be destroyed
+    object_id  TEXT PRIMARY KEY,
+    ts         REAL NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS workers (
     id               TEXT PRIMARY KEY,
     url              TEXT NOT NULL,
+    rack             TEXT NOT NULL DEFAULT '',
     status           TEXT NOT NULL CHECK (status IN ('alive', 'dead')),
-    last_heartbeat   REAL NOT NULL,               -- unix time
+    last_heartbeat   REAL NOT NULL,
     registered_at    TEXT NOT NULL,
-    reported_chunks  INTEGER,                     -- chunk count from the last heartbeat
-    disk_free        INTEGER                      -- bytes, from the last heartbeat
+    reported_chunks  INTEGER,
+    disk_free        INTEGER,
+    capacity         INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS users (
@@ -66,6 +104,19 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash  TEXT NOT NULL,                 -- bcrypt
     role           TEXT NOT NULL CHECK (role IN ('admin', 'user')),
     updated_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS s3_keys (
+    access_key  TEXT PRIMARY KEY,
+    secret      BLOB NOT NULL,                    -- wrapped with the master key (signatures need the plain secret)
+    username    TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS buckets (
+    name        TEXT PRIMARY KEY,
+    owner       TEXT,
+    created_at  TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -77,7 +128,12 @@ CREATE TABLE IF NOT EXISTS events (
 """
 
 _conn: sqlite3.Connection | None = None
+_path = ""
 _lock = threading.RLock()
+
+
+class Conflict(Exception):
+    """The row was not in the expected state any more."""
 
 
 def now_iso() -> str:
@@ -89,21 +145,20 @@ def iso_from_unix(ts: float) -> str:
 
 
 def init(path: str | None = None) -> None:
-    global _conn
-    path = path or config.DB_PATH
-    if path != ":memory:":
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-    _conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+    global _conn, _path
+    _path = path or config.DB_PATH
+    os.makedirs(os.path.dirname(_path) or ".", exist_ok=True)
+    _conn = sqlite3.connect(_path, check_same_thread=False, isolation_level=None)
     _conn.row_factory = sqlite3.Row
     _conn.execute("PRAGMA journal_mode=WAL")
     _conn.execute("PRAGMA foreign_keys=ON")
     _conn.execute("PRAGMA synchronous=NORMAL")
     _conn.executescript(SCHEMA)
-    # Databases created before ownership existed: add the column (existing objects get no owner,
-    # so only an admin can see them).
-    if "owner" not in {r["name"] for r in _conn.execute("PRAGMA table_info(objects)")}:
-        _conn.execute("ALTER TABLE objects ADD COLUMN owner TEXT")
-    _conn.execute("CREATE INDEX IF NOT EXISTS idx_objects_owner ON objects(owner)")
+    _conn.execute("INSERT OR IGNORE INTO settings VALUES ('cluster_id', ?)", (str(uuid.uuid4()),))
+
+
+def ready() -> bool:
+    return _conn is not None
 
 
 def close() -> None:
@@ -137,49 +192,77 @@ def query_one(sql: str, params: tuple = ()) -> sqlite3.Row | None:
 
 
 def execute(sql: str, params: tuple = ()) -> int:
-    """Run one statement on its own; returns the number of rows changed."""
     with _lock:
         return _conn.execute(sql, params).rowcount
+
+
+def scan_sync(sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+    c = sqlite3.connect(_path, isolation_level=None)
+    try:
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA query_only=ON")
+        return c.execute(sql, params).fetchall()
+    finally:
+        c.close()
+
+
+async def scan(sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+    """A slow read, on its own connection and thread."""
+    return await asyncio.to_thread(scan_sync, sql, params)
+
+
+def cluster_id() -> str:
+    return query_one("SELECT value FROM settings WHERE key = 'cluster_id'")["value"]
 
 
 # ---- Events ----
 
 def add_event(type_: str, message: str) -> None:
+    metrics.EVENTS.labels(type_).inc()
     execute("INSERT INTO events (ts, type, message) VALUES (?, ?, ?)", (now_iso(), type_, message))
 
 
 def list_events(limit: int = 50) -> list[dict]:
-    rows = query("SELECT ts, type, message FROM events ORDER BY id DESC LIMIT ?", (limit,))
-    return [dict(r) for r in rows]
+    return [dict(r) for r in query("SELECT ts, type, message FROM events ORDER BY id DESC LIMIT ?", (limit,))]
+
+
+def expire() -> None:
+    """Drop old events and tombstones."""
+    execute("DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - ?", (config.MAX_EVENTS,))
+    execute("DELETE FROM tombstones WHERE ts < ?", (time.time() - config.TOMBSTONE_TTL,))
 
 
 # ---- Workers ----
 
-def upsert_worker(worker_id: str, url: str) -> str | None:
-    """Mark a worker alive (insert or update). Returns its previous status, or None if new."""
+def upsert_worker(worker_id: str, url: str, rack: str = "", capacity: int | None = None,
+                  disk_free: int | None = None) -> str | None:
+    """Mark a worker alive. Returns its previous status, or None if new.
+
+    Raises Conflict if another machine with the same id is alive: two workers sharing an id
+    would each be sent only half of the chunks recorded for it.
+    """
     now = time.time()
     with tx() as c:
-        row = c.execute("SELECT status FROM workers WHERE id = ?", (worker_id,)).fetchone()
-        if row is None:
-            c.execute(
-                "INSERT INTO workers (id, url, status, last_heartbeat, registered_at) VALUES (?, ?, 'alive', ?, ?)",
-                (worker_id, url, now, now_iso()),
-            )
-            return None
+        row = c.execute("SELECT status, url FROM workers WHERE id = ?", (worker_id,)).fetchone()
+        if row is not None and row["status"] == "alive" and row["url"] != url:
+            raise Conflict(f"{worker_id} is already registered and alive at {row['url']}")
         c.execute(
-            "UPDATE workers SET url = ?, status = 'alive', last_heartbeat = ?, registered_at = ? WHERE id = ?",
-            (url, now, now_iso(), worker_id),
+            "INSERT INTO workers (id, url, rack, status, last_heartbeat, registered_at, capacity, disk_free)"
+            " VALUES (?, ?, ?, 'alive', ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET url = excluded.url,"
+            " rack = excluded.rack, status = 'alive', last_heartbeat = excluded.last_heartbeat,"
+            " registered_at = excluded.registered_at, capacity = excluded.capacity, disk_free = excluded.disk_free",
+            (worker_id, url, rack, now, now_iso(), capacity, disk_free),
         )
-        return row["status"]
+        return row["status"] if row else None
 
 
-def record_heartbeat(worker_id: str, chunk_count: int | None, disk_free: int | None) -> bool:
-    """Update an alive worker's heartbeat. Returns False if the worker is unknown or dead."""
-    changed = execute(
-        "UPDATE workers SET last_heartbeat = ?, reported_chunks = ?, disk_free = ? WHERE id = ? AND status = 'alive'",
-        (time.time(), chunk_count, disk_free, worker_id),
-    )
-    return changed == 1
+def record_heartbeat(worker_id: str, chunk_count: int | None, disk_free: int | None, capacity: int | None) -> bool:
+    """Returns False if the worker is unknown or dead."""
+    return execute(
+        "UPDATE workers SET last_heartbeat = ?, reported_chunks = ?, disk_free = ?, capacity = ?"
+        " WHERE id = ? AND status = 'alive'",
+        (time.time(), chunk_count, disk_free, capacity, worker_id),
+    ) == 1
 
 
 def get_worker(worker_id: str) -> sqlite3.Row | None:
@@ -194,123 +277,222 @@ def alive_workers() -> list[sqlite3.Row]:
     return query("SELECT * FROM workers WHERE status = 'alive' ORDER BY id")
 
 
+def mark_worker_dead(worker_id: str, cutoff: float) -> bool:
+    """Mark an alive worker dead if its last heartbeat is older than cutoff. True if it changed."""
+    return execute("UPDATE workers SET status = 'dead' WHERE id = ? AND status = 'alive' AND last_heartbeat < ?",
+                   (worker_id, cutoff)) == 1
+
+
+def forget_worker(worker_id: str) -> int | None:
+    """Remove a dead worker for good, with its copy records. Returns how many, or None if not dead."""
+    with tx() as c:
+        if c.execute("DELETE FROM workers WHERE id = ? AND status = 'dead'", (worker_id,)).rowcount == 0:
+            return None
+        return c.execute("DELETE FROM replicas WHERE worker_id = ?", (worker_id,)).rowcount
+
+
 # ---- Objects ----
 
-def create_pending_object(
-    object_id: str, name: str, content_type: str, custom: dict[str, str], owner: str | None = None
-) -> None:
-    """Insert the object row first (status 'pending') so reconciliation never treats its chunks as orphans."""
+def create_object(object_id: str, name: str, content_type: str, custom: dict[str, str], owner: str | None,
+                  status: str, data_key: bytes | None, bucket: str | None = None, key: str | None = None) -> None:
+    """Insert the row before any chunk is written, so reconciliation never mistakes the chunks for orphans."""
     now = now_iso()
     with tx() as c:
         c.execute(
-            "INSERT INTO objects (id, name, size, content_type, num_chunks, status, created_at, modified_at, owner)"
-            " VALUES (?, ?, 0, ?, 0, 'pending', ?, ?, ?)",
-            (object_id, name, content_type, now, now, owner),
+            "INSERT INTO objects (id, name, content_type, status, created_at, modified_at, touched, owner, bucket, key, data_key)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (object_id, name, content_type, status, now, now, time.time(), owner, bucket, key, data_key),
         )
-        c.executemany(
-            "INSERT INTO custom_metadata (object_id, key, value) VALUES (?, ?, ?)",
-            [(object_id, k, v) for k, v in custom.items()],
-        )
+        c.executemany("INSERT INTO custom_metadata (object_id, key, value) VALUES (?, ?, ?)",
+                      [(object_id, k, v) for k, v in custom.items()])
 
 
-def add_chunk(object_id: str, chunk_id: str, idx: int, size: int, checksum: str, worker_ids: list[str]) -> None:
+def next_seq(object_id: str) -> int:
+    """Reserve the next chunk number of an object."""
+    row = query_one("UPDATE objects SET next_seq = next_seq + 1, touched = ? WHERE id = ?"
+                    " AND status IN ('pending', 'uploading') RETURNING next_seq - 1 AS seq", (time.time(), object_id))
+    if row is None:
+        raise Conflict("the upload was aborted")
+    return row["seq"]
+
+
+def _insert_chunks(c: sqlite3.Connection, object_id: str, part: int, chunks: list) -> None:
+    now = time.time()
+    c.executemany("INSERT INTO chunks (id, object_id, part, idx, size, checksum) VALUES (?, ?, ?, ?, ?, ?)",
+                  [(ch.id, object_id, part, i, ch.size, ch.checksum) for i, ch in enumerate(chunks)])
+    c.executemany("INSERT INTO replicas (chunk_id, worker_id, state, added_at) VALUES (?, ?, 'ok', ?)",
+                  [(ch.id, w, now) for ch in chunks for w in ch.workers])
+
+
+def _complete(c: sqlite3.Connection, object_id: str, from_status: str, **cols) -> str | None:
+    """Make an object visible. If it replaces another object under the same key, that one moves to
+    'deleting' in the same transaction; its id is returned."""
+    obj = c.execute("SELECT bucket, key FROM objects WHERE id = ? AND status = ?", (object_id, from_status)).fetchone()
+    if obj is None:
+        raise Conflict("the upload was aborted")
+    old = None
+    if obj["bucket"] is not None:
+        row = c.execute("UPDATE objects SET status = 'deleting' WHERE bucket = ? AND key = ? AND status = 'complete'"
+                        " RETURNING id", (obj["bucket"], obj["key"])).fetchone()
+        old = row["id"] if row else None
+    now = now_iso()
+    cols |= {"status": "complete", "created_at": now, "modified_at": now}
+    c.execute(f"UPDATE objects SET {', '.join(f'{k} = ?' for k in cols)} WHERE id = ?", (*cols.values(), object_id))
+    return old
+
+
+def finish_object(object_id: str, stored, etag: str) -> str | None:
+    """Record the chunks of a single-request upload and make the object visible, in one transaction."""
     with tx() as c:
-        c.execute(
-            "INSERT INTO chunks (id, object_id, idx, size, checksum) VALUES (?, ?, ?, ?, ?)",
-            (chunk_id, object_id, idx, size, checksum),
-        )
-        c.executemany(
-            "INSERT INTO replicas (chunk_id, worker_id, state) VALUES (?, ?, 'ok')",
-            [(chunk_id, w) for w in worker_ids],
-        )
+        _insert_chunks(c, object_id, 0, stored.chunks)
+        return _complete(c, object_id, "pending", size=stored.size, checksum=stored.sha256, checksum_type="full",
+                         etag=etag, num_chunks=len(stored.chunks))
 
 
-def complete_object(object_id: str, size: int, checksum: str, num_chunks: int) -> None:
-    execute(
-        "UPDATE objects SET size = ?, checksum = ?, num_chunks = ?, status = 'complete' WHERE id = ?",
-        (size, checksum, num_chunks, object_id),
-    )
+def save_part(object_id: str, part: int, stored) -> list[dict]:
+    """Record an uploaded part, replacing an earlier upload of it. Returns the replaced copies."""
+    with tx() as c:
+        if c.execute("UPDATE objects SET touched = ? WHERE id = ? AND status = 'uploading'",
+                     (time.time(), object_id)).rowcount == 0:
+            raise Conflict("the upload was completed or aborted")
+        old = _drop_part(c, object_id, part)
+        c.execute("INSERT INTO parts (object_id, part, size, sha256, md5, stored_at) VALUES (?, ?, ?, ?, ?, ?)",
+                  (object_id, part, stored.size, stored.sha256, stored.md5, now_iso()))
+        _insert_chunks(c, object_id, part, stored.chunks)
+        return old
+
+
+def _drop_part(c: sqlite3.Connection, object_id: str, part: int) -> list[dict]:
+    copies = [dict(r) for r in c.execute(
+        "SELECT r.chunk_id, w.url FROM chunks c JOIN replicas r ON r.chunk_id = c.id JOIN workers w ON w.id = r.worker_id"
+        " WHERE c.object_id = ? AND c.part = ?", (object_id, part))]
+    c.execute("DELETE FROM chunks WHERE object_id = ? AND part = ?", (object_id, part))
+    c.execute("DELETE FROM parts WHERE object_id = ? AND part = ?", (object_id, part))
+    return copies
+
+
+def list_parts(object_id: str) -> list[sqlite3.Row]:
+    return query("SELECT * FROM parts WHERE object_id = ? ORDER BY part", (object_id,))
+
+
+def finish_parts(object_id: str, keep: list[int], checksum: str, checksum_type: str, etag: str) -> tuple[str | None, list[dict]]:
+    """Assemble an object from its parts. Returns (id of the object it replaced, copies of parts left out)."""
+    with tx() as c:
+        parts = {r["part"]: r["size"] for r in c.execute("SELECT part, size FROM parts WHERE object_id = ?", (object_id,))}
+        if set(keep) - parts.keys():
+            raise Conflict("a part disappeared while the upload was being completed")
+        dropped = [copy for p in parts.keys() - set(keep) for copy in _drop_part(c, object_id, p)]
+        n = c.execute("SELECT COUNT(*) FROM chunks WHERE object_id = ?", (object_id,)).fetchone()[0]
+        old = _complete(c, object_id, "uploading", size=sum(parts[p] for p in keep), checksum=checksum,
+                        checksum_type=checksum_type, etag=etag, num_chunks=n)
+        c.execute("DELETE FROM parts WHERE object_id = ?", (object_id,))
+        return old, dropped
+
+
+def mark_deleting(object_id: str, *from_status: str) -> bool:
+    """Move an object to 'deleting'. False if it was not in one of the given states."""
+    marks = ",".join("?" * len(from_status))
+    return execute(f"UPDATE objects SET status = 'deleting' WHERE id = ? AND status IN ({marks})",
+                   (object_id, *from_status)) == 1
 
 
 def delete_object_row(object_id: str) -> None:
-    """Delete an object; chunks, replicas and custom metadata go with it (ON DELETE CASCADE)."""
-    execute("DELETE FROM objects WHERE id = ?", (object_id,))
+    """Delete an object with everything that belongs to it, and remember that it was deleted on purpose."""
+    with tx() as c:
+        c.execute("INSERT OR REPLACE INTO tombstones VALUES (?, ?)", (object_id, time.time()))
+        c.execute("DELETE FROM objects WHERE id = ?", (object_id,))
 
 
 def get_object(object_id: str) -> sqlite3.Row | None:
     return query_one("SELECT * FROM objects WHERE id = ?", (object_id,))
 
 
-def get_custom_metadata(object_id: str) -> dict[str, str]:
-    rows = query("SELECT key, value FROM custom_metadata WHERE object_id = ? ORDER BY key", (object_id,))
-    return {r["key"]: r["value"] for r in rows}
+def get_by_key(bucket: str, key: str) -> sqlite3.Row | None:
+    return query_one("SELECT * FROM objects WHERE bucket = ? AND key = ? AND status = 'complete'", (bucket, key))
 
 
-def get_chunks_with_replicas(object_id: str) -> list[dict]:
-    """Chunks of an object in order, each with its replicas and the replica worker's status and url."""
-    rows = query(
-        """
-        SELECT c.id, c.idx, c.size, c.checksum,
-               r.worker_id, r.state, w.status AS worker_status, w.url AS worker_url
-        FROM chunks c
-        LEFT JOIN replicas r ON r.chunk_id = c.id
-        LEFT JOIN workers w ON w.id = r.worker_id
-        WHERE c.object_id = ?
-        ORDER BY c.idx, r.worker_id
-        """,
-        (object_id,),
-    )
-    chunks: dict[str, dict] = {}
-    for r in rows:
-        ch = chunks.setdefault(
-            r["id"], {"id": r["id"], "idx": r["idx"], "size": r["size"], "checksum": r["checksum"], "replicas": []}
-        )
-        if r["worker_id"] is not None:
-            ch["replicas"].append(
-                {
-                    "worker_id": r["worker_id"],
-                    "state": r["state"],
-                    "worker_status": r["worker_status"] or "unknown",
-                    "worker_url": r["worker_url"],
-                }
-            )
-    return list(chunks.values())
+def objects_with_status(status: str) -> list[sqlite3.Row]:
+    return query("SELECT * FROM objects WHERE status = ?", (status,))
+
+
+def list_uploads(owner: str | None, bucket: str | None = None) -> list[sqlite3.Row]:
+    return query("SELECT * FROM objects WHERE status = 'uploading' AND (?1 IS NULL OR owner = ?1)"
+                 " AND (?2 IS NULL OR bucket = ?2) ORDER BY created_at", (owner, bucket))
 
 
 def list_complete_objects(limit: int, offset: int, owner: str | None = None) -> tuple[list[sqlite3.Row], int]:
-    """Complete objects, newest first. With owner, only that user's objects (None means all)."""
+    """Complete objects, newest first. With owner, only that user's objects."""
     where, params = "status = 'complete'", ()
     if owner is not None:
         where, params = "status = 'complete' AND owner = ?", (owner,)
-    rows = query(
-        f"SELECT id, name, size, content_type, created_at, owner FROM objects WHERE {where}"
-        " ORDER BY created_at DESC, id LIMIT ? OFFSET ?",
-        (*params, limit, offset),
-    )
-    total = query_one(f"SELECT COUNT(*) AS n FROM objects WHERE {where}", params)["n"]
-    return rows, total
+    rows = query(f"SELECT id, name, size, content_type, created_at, owner, bucket FROM objects WHERE {where}"
+                 " ORDER BY created_at DESC, id LIMIT ? OFFSET ?", (*params, limit, offset))
+    return rows, query_one(f"SELECT COUNT(*) AS n FROM objects WHERE {where}", params)["n"]
 
 
-# ---- Users ----
+# ---- Chunks ----
 
-def upsert_user(username: str, password_hash: str, role: str) -> None:
-    execute(
-        "INSERT INTO users (username, password_hash, role, updated_at) VALUES (?, ?, ?, ?)"
-        " ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash,"
-        " role = excluded.role, updated_at = excluded.updated_at",
-        (username, password_hash, role, now_iso()),
-    )
+_CHUNK_COLS = """
+    SELECT c.id, c.object_id, c.size, c.checksum, o.status AS object_status,
+           r.worker_id, r.state, r.added_at, w.status AS worker_status, w.url AS worker_url, w.rack
+    FROM chunks c JOIN objects o ON o.id = c.object_id
+    LEFT JOIN replicas r ON r.chunk_id = c.id
+    LEFT JOIN workers w ON w.id = r.worker_id
+"""
 
 
-def get_user(username: str) -> sqlite3.Row | None:
-    return query_one("SELECT username, password_hash, role FROM users WHERE username = ?", (username,))
+def _group(rows: list[sqlite3.Row]) -> list[dict]:
+    chunks: dict[str, dict] = {}
+    for r in rows:
+        ch = chunks.setdefault(r["id"], {k: r[k] for k in ("id", "object_id", "size", "checksum", "object_status")}
+                               | {"seq": seq_of(r["id"]), "replicas": []})
+        if r["worker_id"] is not None:
+            ch["replicas"].append({"worker_id": r["worker_id"], "state": r["state"], "rack": r["rack"] or "", "added_at": r["added_at"],
+                                   "worker_status": r["worker_status"] or "unknown", "worker_url": r["worker_url"]})
+    return list(chunks.values())
+
+
+def object_chunks(object_id: str) -> list[dict]:
+    """Chunks of an object in order, each with its replicas."""
+    return _group(query(_CHUNK_COLS + " WHERE c.object_id = ? ORDER BY c.part, c.idx, r.worker_id", (object_id,)))
+
+
+def get_chunks(ids: list[str]) -> dict[str, dict]:
+    """The given chunks with their replicas, in one query."""
+    return {c["id"]: c for c in _group(query(
+        _CHUNK_COLS + " WHERE c.id IN (SELECT value FROM json_each(?)) ORDER BY c.id, r.worker_id", (json.dumps(ids),)))}
+
+
+def object_states(ids: list[str]) -> dict[str, str]:
+    """{object id: status} for known objects, with 'deleted' for tombstones. Unknown ids are absent."""
+    j = json.dumps(ids)
+    out = {r["object_id"]: "deleted" for r in query(
+        "SELECT object_id FROM tombstones WHERE object_id IN (SELECT value FROM json_each(?))", (j,))}
+    out.update({r["id"]: r["status"] for r in query(
+        "SELECT id, status FROM objects WHERE id IN (SELECT value FROM json_each(?))", (j,))})
+    return out
 
 
 # ---- Replicas ----
 
-def replica_counts() -> dict[str, int]:
-    """Number of replica rows per worker (any state); used to balance placement."""
-    return {r["worker_id"]: r["n"] for r in query("SELECT worker_id, COUNT(*) AS n FROM replicas GROUP BY worker_id")}
+def replicas_in_range(worker_id: str, after: str, upto: str | None, before: float) -> dict[str, str]:
+    """{chunk id: state} of this worker's copies with after < id <= upto that were recorded before a time."""
+    rows = query(
+        "SELECT r.chunk_id, r.state FROM replicas r JOIN chunks c ON c.id = r.chunk_id JOIN objects o ON o.id = c.object_id"
+        " WHERE r.worker_id = ?1 AND r.chunk_id > ?2 AND (?3 IS NULL OR r.chunk_id <= ?3) AND r.added_at < ?4"
+        " AND o.status IN ('complete', 'uploading')", (worker_id, after, upto, before))
+    return {r["chunk_id"]: r["state"] for r in rows}
+
+
+def upsert_replica(chunk_id: str, worker_id: str, state: str) -> bool:
+    """False if the chunk no longer exists (its object was deleted meanwhile)."""
+    try:
+        execute("INSERT INTO replicas (chunk_id, worker_id, state, added_at) VALUES (?, ?, ?, ?)"
+                " ON CONFLICT (chunk_id, worker_id) DO UPDATE SET state = excluded.state",
+                (chunk_id, worker_id, state, time.time()))
+        return True
+    except sqlite3.IntegrityError:
+        return False
 
 
 def mark_replica_corrupt(chunk_id: str, worker_id: str) -> None:
@@ -321,145 +503,153 @@ def delete_replica(chunk_id: str, worker_id: str) -> None:
     execute("DELETE FROM replicas WHERE chunk_id = ? AND worker_id = ?", (chunk_id, worker_id))
 
 
-# ---- Metadata updates and deletion ----
+COUNTS_SQL = "SELECT worker_id, COUNT(*) AS n FROM replicas GROUP BY worker_id"
+
+# Per chunk: how many copies are available (state 'ok' on an alive worker).
+_AVAIL = """
+    SELECT c.id, (SELECT COUNT(*) FROM replicas r JOIN workers w ON w.id = r.worker_id
+                  WHERE r.chunk_id = c.id AND r.state = 'ok' AND w.status = 'alive') AS avail
+    FROM chunks c JOIN objects o ON o.id = c.object_id AND o.status IN ('complete', 'uploading')
+"""
+OFF_TARGET_SQL = f"SELECT id, avail FROM ({_AVAIL}) WHERE avail <> ? ORDER BY avail, id"
+CORRUPT_SQL = """
+    SELECT r.chunk_id, r.worker_id, w.url AS worker_url,
+           (SELECT COUNT(*) FROM replicas g JOIN workers gw ON gw.id = g.worker_id
+            WHERE g.chunk_id = r.chunk_id AND g.state = 'ok' AND gw.status = 'alive') AS avail
+    FROM replicas r JOIN workers w ON w.id = r.worker_id AND w.status = 'alive'
+    WHERE r.state = 'corrupt'
+"""
+
+
+def available_copies_on(worker_id: str) -> int:
+    return query_one("SELECT COUNT(*) AS n FROM replicas WHERE worker_id = ? AND state = 'ok'", (worker_id,))["n"]
+
+
+_summary: tuple[float, dict] = (0.0, {})
+
+
+def summary(max_age: float = 0.0) -> dict:
+    """Cluster-wide counts for status and metrics. Slow on big clusters: call it from a thread."""
+    global _summary
+    if time.time() - _summary[0] <= max_age:
+        return _summary[1]
+    totals = scan_sync("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b FROM objects WHERE status = 'complete'")[0]
+    s = {
+        "objects": totals["n"], "bytes": totals["b"],
+        "histogram": {r["avail"]: r["n"] for r in scan_sync(f"SELECT avail, COUNT(*) AS n FROM ({_AVAIL}) GROUP BY avail")},
+        "corrupt": scan_sync("SELECT COUNT(*) AS n FROM replicas WHERE state = 'corrupt'")[0]["n"],
+        "copies": {r["worker_id"]: r["n"] for r in scan_sync(
+            "SELECT worker_id, COUNT(*) AS n FROM replicas WHERE state = 'ok' GROUP BY worker_id")},
+        "workers": [dict(w) for w in list_workers()],
+    }
+    _summary = (time.time(), s)
+    return s
+
+
+# ---- Custom metadata ----
+
+def get_custom_metadata(object_id: str) -> dict[str, str]:
+    return {r["key"]: r["value"] for r in query(
+        "SELECT key, value FROM custom_metadata WHERE object_id = ? ORDER BY key", (object_id,))}
+
 
 class _TooManyKeys(Exception):
     pass
 
 
 def update_custom_metadata(object_id: str, changes: dict[str, str | None], max_keys: int) -> bool:
-    """Apply a PATCH: set each key, remove keys whose value is None, bump modified_at.
-
-    Returns False (and changes nothing) if the result would have more than max_keys keys.
-    """
+    """Set each key, remove keys whose value is None. Returns False (and changes nothing) if there would be too many."""
     try:
         with tx() as c:
             for key, value in changes.items():
                 if value is None:
                     c.execute("DELETE FROM custom_metadata WHERE object_id = ? AND key = ?", (object_id, key))
                 else:
-                    c.execute(
-                        "INSERT INTO custom_metadata (object_id, key, value) VALUES (?, ?, ?)"
-                        " ON CONFLICT (object_id, key) DO UPDATE SET value = excluded.value",
-                        (object_id, key, value),
-                    )
-            n = c.execute("SELECT COUNT(*) FROM custom_metadata WHERE object_id = ?", (object_id,)).fetchone()[0]
-            if n > max_keys:
-                raise _TooManyKeys  # rolls the transaction back
+                    c.execute("INSERT INTO custom_metadata (object_id, key, value) VALUES (?, ?, ?)"
+                              " ON CONFLICT (object_id, key) DO UPDATE SET value = excluded.value", (object_id, key, value))
+            if c.execute("SELECT COUNT(*) FROM custom_metadata WHERE object_id = ?", (object_id,)).fetchone()[0] > max_keys:
+                raise _TooManyKeys
             c.execute("UPDATE objects SET modified_at = ? WHERE id = ?", (now_iso(), object_id))
     except _TooManyKeys:
         return False
     return True
 
 
-def mark_deleting(object_id: str) -> bool:
-    """Move a complete object to 'deleting'. False if it was not 'complete' (unknown, pending or already deleting)."""
-    return execute("UPDATE objects SET status = 'deleting' WHERE id = ? AND status = 'complete'", (object_id,)) == 1
+# ---- Users and S3 access keys ----
+
+def upsert_user(username: str, password_hash: str, role: str) -> None:
+    execute("INSERT INTO users (username, password_hash, role, updated_at) VALUES (?, ?, ?, ?)"
+            " ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash,"
+            " role = excluded.role, updated_at = excluded.updated_at", (username, password_hash, role, now_iso()))
 
 
-# ---- Maintenance and status queries ----
-
-# Per chunk of a complete object: how many copies are available (state 'ok' on an alive worker).
-_AVAILABILITY_SQL = """
-    SELECT c.id, c.idx, c.checksum, c.object_id,
-           COALESCE(SUM(CASE WHEN r.state = 'ok' AND w.status = 'alive' THEN 1 ELSE 0 END), 0) AS avail
-    FROM chunks c
-    JOIN objects o ON o.id = c.object_id AND o.status = 'complete'
-    LEFT JOIN replicas r ON r.chunk_id = c.id
-    LEFT JOIN workers w ON w.id = r.worker_id
-    GROUP BY c.id
-"""
+def get_user(username: str) -> sqlite3.Row | None:
+    return query_one("SELECT username, password_hash, role FROM users WHERE username = ?", (username,))
 
 
-def chunks_with_availability(op: str, n: int) -> list[sqlite3.Row]:
-    """Chunks of complete objects whose available-copy count compares to n with op ('<', '>', '=')."""
-    assert op in ("<", ">", "=")
-    return query(f"SELECT * FROM ({_AVAILABILITY_SQL}) WHERE avail {op} ? ORDER BY object_id, idx", (n,))
+def add_s3_key(access_key: str, secret: bytes, username: str) -> None:
+    execute("INSERT INTO s3_keys VALUES (?, ?, ?, ?)", (access_key, secret, username, now_iso()))
 
 
-def availability_histogram() -> dict[int, int]:
-    """{number of available copies: number of chunks} over chunks of complete objects."""
-    return {r["avail"]: r["n"] for r in query(f"SELECT avail, COUNT(*) AS n FROM ({_AVAILABILITY_SQL}) GROUP BY avail")}
+def get_s3_key(access_key: str) -> sqlite3.Row | None:
+    return query_one("SELECT k.access_key, k.secret, u.username, u.role FROM s3_keys k"
+                     " JOIN users u ON u.username = k.username WHERE k.access_key = ?", (access_key,))
 
 
-def get_chunk(chunk_id: str) -> dict | None:
-    """One chunk with its replicas (same shape as get_chunks_with_replicas) and its object's status."""
-    row = query_one("SELECT c.object_id, o.status FROM chunks c JOIN objects o ON o.id = c.object_id WHERE c.id = ?", (chunk_id,))
-    if row is None:
-        return None
-    for chunk in get_chunks_with_replicas(row["object_id"]):
-        if chunk["id"] == chunk_id:
-            chunk["object_status"] = row["status"]
-            return chunk
-    return None
+def list_s3_keys(username: str) -> list[sqlite3.Row]:
+    return query("SELECT access_key, created_at FROM s3_keys WHERE username = ? ORDER BY created_at", (username,))
 
 
-def replicas_on_worker(worker_id: str) -> dict[str, str]:
-    """{chunk_id: state} for this worker's replicas of complete objects."""
-    rows = query(
-        "SELECT r.chunk_id, r.state FROM replicas r JOIN chunks c ON c.id = r.chunk_id"
-        " JOIN objects o ON o.id = c.object_id AND o.status = 'complete' WHERE r.worker_id = ?",
-        (worker_id,),
-    )
-    return {r["chunk_id"]: r["state"] for r in rows}
+def delete_s3_key(access_key: str, username: str) -> bool:
+    return execute("DELETE FROM s3_keys WHERE access_key = ? AND username = ?", (access_key, username)) == 1
 
 
-def upsert_replica(chunk_id: str, worker_id: str, state: str) -> bool:
-    """Insert or update a replica row. False if the chunk no longer exists (object deleted meanwhile)."""
+# ---- Buckets ----
+
+def create_bucket(name: str, owner: str | None) -> bool:
+    return execute("INSERT OR IGNORE INTO buckets VALUES (?, ?, ?)", (name, owner, now_iso())) == 1
+
+
+def get_bucket(name: str) -> sqlite3.Row | None:
+    return query_one("SELECT * FROM buckets WHERE name = ?", (name,))
+
+
+def list_buckets(owner: str | None) -> list[sqlite3.Row]:
+    return query("SELECT * FROM buckets WHERE ?1 IS NULL OR owner = ?1 ORDER BY name", (owner,))
+
+
+def delete_bucket(name: str) -> bool:
+    """False if the bucket still has objects or unfinished uploads."""
     try:
-        execute(
-            "INSERT INTO replicas (chunk_id, worker_id, state) VALUES (?, ?, ?)"
-            " ON CONFLICT (chunk_id, worker_id) DO UPDATE SET state = excluded.state",
-            (chunk_id, worker_id, state),
-        )
+        execute("DELETE FROM buckets WHERE name = ?", (name,))
         return True
     except sqlite3.IntegrityError:
         return False
 
 
-def corrupt_replicas() -> list[sqlite3.Row]:
-    """Corrupt replicas on alive workers, with how many available copies their chunk still has."""
-    return query(
-        f"""
-        SELECT r.chunk_id, r.worker_id, w.url AS worker_url, a.avail
-        FROM replicas r
-        JOIN workers w ON w.id = r.worker_id AND w.status = 'alive'
-        JOIN ({_AVAILABILITY_SQL}) a ON a.id = r.chunk_id
-        WHERE r.state = 'corrupt'
-        """
-    )
+def list_keys(bucket: str, prefix: str, after: str, delimiter: str, limit: int) -> tuple[list, list[str], str | None]:
+    """One page of a bucket listing: (objects, common prefixes, marker for the next page or None).
 
-
-def count_corrupt_replicas() -> int:
-    return query_one("SELECT COUNT(*) AS n FROM replicas WHERE state = 'corrupt'")["n"]
-
-
-def ok_copies_per_worker() -> dict[str, int]:
-    rows = query("SELECT worker_id, COUNT(*) AS n FROM replicas WHERE state = 'ok' GROUP BY worker_id")
-    return {r["worker_id"]: r["n"] for r in rows}
-
-
-def available_copies_on(worker_id: str) -> int:
-    """Copies on this worker that currently count toward replication."""
-    return query_one(
-        "SELECT COUNT(*) AS n FROM replicas r JOIN chunks c ON c.id = r.chunk_id"
-        " JOIN objects o ON o.id = c.object_id AND o.status = 'complete'"
-        " WHERE r.worker_id = ? AND r.state = 'ok'",
-        (worker_id,),
-    )["n"]
-
-
-def mark_worker_dead(worker_id: str, cutoff: float) -> bool:
-    """Mark an alive worker dead if its last heartbeat is older than cutoff. True if it changed."""
-    return execute(
-        "UPDATE workers SET status = 'dead' WHERE id = ? AND status = 'alive' AND last_heartbeat < ?",
-        (worker_id, cutoff),
-    ) == 1
-
-
-def objects_with_status(status: str) -> list[sqlite3.Row]:
-    return query("SELECT id, name FROM objects WHERE status = ?", (status,))
-
-
-def count_complete_objects() -> int:
-    return query_one("SELECT COUNT(*) AS n FROM objects WHERE status = 'complete'")["n"]
+    Keys that share a common prefix are skipped with one index seek, not read one by one.
+    """
+    objects, prefixes = [], []
+    top = "\U0010ffff"
+    cursor = max(after, prefix)
+    inclusive = cursor == prefix and after != prefix
+    last = None
+    while True:
+        rows = query(f"SELECT * FROM objects WHERE bucket = ? AND key {'>=' if inclusive else '>'} ? AND key <= ?"
+                     " AND status = 'complete' ORDER BY key LIMIT ?", (bucket, cursor, prefix + top, limit + 1))
+        if not rows:
+            return objects, prefixes, None
+        for r in rows:
+            inclusive = False
+            if len(objects) + len(prefixes) >= limit:
+                return objects, prefixes, last
+            cut = r["key"].find(delimiter, len(prefix)) if delimiter else -1
+            if cut >= 0:
+                prefixes.append(r["key"][: cut + len(delimiter)])
+                cursor = last = prefixes[-1] + top
+                break
+            objects.append(r)
+            cursor = last = r["key"]

@@ -1,36 +1,24 @@
-"""Client-facing REST API (spec §5): upload, download, metadata, delete, list."""
-import asyncio
-import hashlib
+"""Client-facing REST API: upload, download, metadata, delete, list."""
 import json
-import logging
 import mimetypes
 import os
-import uuid
+import re
+from typing import AsyncIterator
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
-from starlette.concurrency import run_in_threadpool
 
-from . import config, db, maintenance, ops, workers
+from . import config, db, storage
 from .auth import current_user
-from .chunking import chunk_id as make_chunk_id
-from .chunking import read_chunk
 from .errors import api_error
-from .placement import choose_workers
 from .security import Principal
-
-log = logging.getLogger("controller.api")
 
 router = APIRouter(prefix="/api/v1/objects", tags=["objects"])
 
 MAX_META_KEYS = 100
 MAX_META_KEY_LEN = 128
 MAX_META_VALUE_LEN = 2048
-
-
-class ChunkUnavailable(Exception):
-    """Every copy of a chunk failed while a download was already streaming."""
 
 
 # ---------------------------------------------------------------- helpers
@@ -72,41 +60,25 @@ def _guess_content_type(filename: str, declared: str | None) -> str:
 
 
 def _ordered_replicas(chunk: dict) -> list[dict]:
-    """Available copies in read order first, then the rest (unavailable) sorted by worker id."""
-    first = ops.read_candidates(chunk)
-    taken = {r["worker_id"] for r in first}
-    rest = sorted((r for r in chunk["replicas"] if r["worker_id"] not in taken), key=lambda r: r["worker_id"])
-    return first + rest
+    """Available copies in read order first, then the rest sorted by worker id."""
+    first = storage.read_candidates(chunk)
+    return first + [r for r in chunk["replicas"] if r not in first]
 
 
 def object_metadata(obj) -> dict:
-    """The full metadata body: system fields, custom metadata and chunk locations (spec §3, §5.3)."""
-    chunks = db.get_chunks_with_replicas(obj["id"])
+    """The full metadata body: system fields, custom metadata and chunk locations."""
     return {
-        "id": obj["id"],
-        "name": obj["name"],
-        "size": obj["size"],
-        "content_type": obj["content_type"],
-        "checksum": obj["checksum"],
+        **{k: obj[k] for k in ("id", "name", "size", "content_type", "checksum", "checksum_type", "etag", "num_chunks",
+                               "created_at", "modified_at", "owner", "bucket", "key")},
         "checksum_algorithm": "sha256",
-        "num_chunks": obj["num_chunks"],
         "chunk_size": config.CHUNK_SIZE,
-        "created_at": obj["created_at"],
-        "modified_at": obj["modified_at"],
-        "owner": obj["owner"],
+        "encrypted": obj["data_key"] is not None,
+        "replication_factor": config.REPLICATION_FACTOR,
         "custom_metadata": db.get_custom_metadata(obj["id"]),
         "chunks": [
-            {
-                "index": c["idx"],
-                "id": c["id"],
-                "size": c["size"],
-                "checksum": c["checksum"],
-                "replicas": [
-                    {"worker_id": r["worker_id"], "state": r["state"], "worker_status": r["worker_status"]}
-                    for r in _ordered_replicas(c)
-                ],
-            }
-            for c in chunks
+            {"index": i, "id": c["id"], "size": c["size"], "checksum": c["checksum"],
+             "replicas": [{k: r[k] for k in ("worker_id", "rack", "state", "worker_status")} for r in _ordered_replicas(c)]}
+            for i, c in enumerate(db.object_chunks(obj["id"]))
         ],
     }
 
@@ -115,40 +87,74 @@ def get_visible_object(object_id: str, user: Principal):
     """Object row for a client request: 404 if unknown, still uploading or owned by someone
     else (so other users cannot even learn that it exists), 409 if being deleted."""
     obj = db.get_object(object_id)
-    if obj is None or obj["status"] == "pending" or not (user.is_admin or obj["owner"] == user.username):
+    if obj is None or obj["status"] in ("pending", "uploading") or not (user.is_admin or obj["owner"] == user.username):
         raise api_error(404, "object_not_found", f"object {object_id} does not exist")
     if obj["status"] == "deleting":
         raise api_error(409, "object_being_deleted", f"object {object_id} is being deleted")
     return obj
 
 
+def parse_range(header: str | None, size: int) -> tuple[int, int] | None:
+    """(first, last) byte of a single-range request; None to send everything. Raises 416 if out of bounds."""
+    m = re.fullmatch(r"\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*", header or "")
+    if not m or m.groups() == ("", ""):
+        return None  # absent, malformed or several ranges: RFC 9110 allows answering with the whole object
+    first, last = m.groups()
+    if first == "":
+        start, end = max(0, size - int(last)), size - 1
+        bad = int(last) == 0
+    else:
+        start, end = int(first), min(int(last), size - 1) if last else size - 1
+        if last and int(last) < start:
+            return None
+        bad = False
+    if bad or start >= size:
+        raise storage.StorageError(416, "invalid_range", f"the object has {size} bytes")
+    return start, end
+
+
+class ObjectStream(StreamingResponse):
+    """Always closes its download, even when the client goes away before the first byte."""
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.download.close()
+
+
+async def object_response(obj, range_header: str | None, if_range: str | None, headers: dict[str, str]) -> Response:
+    """The body of an object, or part of it. Shared by the native and the S3 API."""
+    etag = f'"{obj["etag"]}"'
+    rng = parse_range(range_header, obj["size"]) if if_range in (None, etag) else None
+    start, end = rng or (0, obj["size"] - 1)
+    headers = {"ETag": etag, "Accept-Ranges": "bytes", "Content-Length": str(end - start + 1), **headers}
+    if rng:
+        headers["Content-Range"] = f"bytes {start}-{end}/{obj['size']}"
+    download = await storage.open_object(obj, start, end)
+    response = ObjectStream(download, status_code=206 if rng else 200, media_type=obj["content_type"], headers=headers)
+    response.download = download
+    return response
+
+
 # ---------------------------------------------------------------- upload
 
-async def _store_chunk(
-    cid: str, idx: int, data: bytes, checksum: str, alive: dict[str, str], counts: dict[str, int]
-) -> list[str]:
-    """Write REPLICATION_FACTOR copies of a chunk to distinct workers, trying others if a PUT fails.
-
-    Returns the workers that confirmed the write (may be fewer than required).
-    """
-    stored: list[str] = []
-    tried: set[str] = set()
-    while len(stored) < config.REPLICATION_FACTOR:
-        targets = choose_workers(alive, counts, idx, config.REPLICATION_FACTOR - len(stored), exclude=tried)
-        if not targets:
-            break
-        tried.update(targets)
-        results = await asyncio.gather(*(workers.put_chunk(alive[w], cid, data, checksum) for w in targets))
-        stored += [w for w, ok in zip(targets, results) if ok]
-    for w in stored:
-        counts[w] = counts.get(w, 0) + 1
-    return stored
+async def _blocks(file: UploadFile) -> AsyncIterator[bytes]:
+    while block := await file.read(config.CHUNK_SIZE):
+        yield block
 
 
-async def _rollback(object_id: str, written: list[tuple[str, str]], alive: dict[str, str]) -> None:
-    """Best-effort removal of a failed upload. Leftovers are orphans that reconciliation deletes later."""
-    await asyncio.gather(*(workers.delete_chunk(alive[w], cid) for w, cid in written), return_exceptions=True)
-    db.delete_object_row(object_id)
+def parse_metadata(metadata: str | None) -> dict[str, str]:
+    if metadata in (None, ""):
+        return {}
+    try:
+        return normalize_metadata(json.loads(metadata), allow_null=False)  # type: ignore[return-value]
+    except json.JSONDecodeError as e:
+        raise api_error(400, "invalid_metadata", f"metadata is not valid JSON: {e}")
+
+
+def owner_of(user: Principal) -> str | None:
+    return user.username if config.AUTH_ENABLED else None
 
 
 @router.post("", status_code=201)
@@ -159,118 +165,27 @@ async def upload_object(
 ):
     if file is None:
         raise api_error(400, "missing_file", "multipart field 'file' is required")
-    custom: dict[str, str] = {}
-    if metadata not in (None, ""):
-        try:
-            parsed = json.loads(metadata)
-        except json.JSONDecodeError as e:
-            raise api_error(400, "invalid_metadata", f"metadata is not valid JSON: {e}")
-        custom = normalize_metadata(parsed, allow_null=False)  # type: ignore[assignment]
-
-    alive = {w["id"]: w["url"] for w in db.alive_workers()}
-    if len(alive) < config.REPLICATION_FACTOR:
-        raise api_error(
-            503,
-            "insufficient_workers",
-            f"{config.REPLICATION_FACTOR} alive workers are required to store an object, {len(alive)} available",
-        )
-
     name = os.path.basename(file.filename or "") or "unnamed"
-    content_type = _guess_content_type(name, file.content_type)
-    object_id = str(uuid.uuid4())
-    ops.uploads_in_progress.add(object_id)  # before the row exists, so maintenance never sees it as stale
     try:
-        owner = user.username if config.AUTH_ENABLED else None
-        return await _store_object(object_id, name, content_type, custom, file, alive, owner)
-    finally:
-        ops.uploads_in_progress.discard(object_id)
-
-
-async def _store_object(
-    object_id: str, name: str, content_type: str, custom: dict[str, str], file: UploadFile,
-    alive: dict[str, str], owner: str | None,
-):
-    db.create_pending_object(object_id, name, content_type, custom, owner)
-
-    counts = db.replica_counts()
-    whole = hashlib.sha256()
-    size = 0
-    idx = 0
-    written: list[tuple[str, str]] = []  # (worker_id, chunk_id) for rollback
-    try:
-        while True:
-            data = await run_in_threadpool(read_chunk, file.file, config.CHUNK_SIZE)
-            if not data:
-                break
-            whole.update(data)
-            size += len(data)
-            cid = make_chunk_id(object_id, idx)
-            checksum = hashlib.sha256(data).hexdigest()
-            stored = await _store_chunk(cid, idx, data, checksum, alive, counts)
-            written += [(w, cid) for w in stored]
-            if len(stored) < config.REPLICATION_FACTOR:
-                raise api_error(
-                    503,
-                    "storage_unavailable",
-                    f"could not store {config.REPLICATION_FACTOR} copies of chunk {idx} "
-                    f"(stored {len(stored)}); upload rolled back",
-                )
-            db.add_chunk(object_id, cid, idx, len(data), checksum, stored)
-            idx += 1
-            if len(data) < config.CHUNK_SIZE:
-                break
-    except BaseException:
-        await _rollback(object_id, written, alive)
-        raise
+        obj = await storage.put_object(name, _guess_content_type(name, file.content_type), parse_metadata(metadata),
+                                       owner_of(user), _blocks(file))
     finally:
         await file.close()
-
-    db.complete_object(object_id, size, whole.hexdigest(), idx)
-    by = f" by {owner}" if owner else ""
-    db.add_event("object_uploaded", f"{name} ({size} bytes, {idx} chunks) stored as {object_id}{by}")
-    log.info("uploaded %s as %s: %d bytes in %d chunks", name, object_id, size, idx)
-    body = object_metadata(db.get_object(object_id))
-    return JSONResponse(status_code=201, content=body, headers={"Location": f"/api/v1/objects/{object_id}"})
+    return JSONResponse(status_code=201, content=object_metadata(obj), headers={"Location": f"/api/v1/objects/{obj['id']}"})
 
 
 # ---------------------------------------------------------------- download
 
-async def _stream_chunks(object_id: str, chunks: list[dict]):
-    for chunk in chunks:
-        data, _, found_bad = await ops.fetch_valid(chunk)
-        if found_bad:
-            maintenance.wake()  # repair the bad copy now rather than at the next tick
-        if data is not None:
-            yield data
-        else:
-            # Headers are already sent, so a 503 is impossible. Abort the stream: the client
-            # receives fewer bytes than Content-Length and knows the download failed.
-            db.add_event("download_failed", f"object {object_id}: no valid copy of chunk {chunk['idx']} could be read")
-            log.error("aborting download of %s: no valid copy of chunk %s", object_id, chunk["id"])
-            raise ChunkUnavailable(chunk["id"])
-
-
 @router.get("/{object_id}")
-async def download_object(object_id: str, user: Principal = Depends(current_user)):
+async def download_object(object_id: str, range_: str | None = Header(default=None, alias="Range"),
+                          if_range: str | None = Header(default=None), user: Principal = Depends(current_user)):
     obj = get_visible_object(object_id, user)
-    chunks = db.get_chunks_with_replicas(object_id)
-    # Check before sending anything: every chunk needs at least one available copy.
-    lost = [c["idx"] for c in chunks if not ops.available(c["replicas"])]
-    if lost:
-        raise api_error(
-            503,
-            "data_unavailable",
-            f"no intact copy of chunk(s) {lost} of object {object_id} is available "
-            f"(the workers holding them are down, or every copy is corrupt)",
-        )
-    ascii_name = obj["name"].encode("ascii", "replace").decode().replace('"', "_")
-    headers = {
-        "Content-Length": str(obj["size"]),
-        "Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(obj['name'])}",
-        "ETag": f'"{obj["checksum"]}"',
-        "X-Object-Id": object_id,
-    }
-    return StreamingResponse(_stream_chunks(object_id, chunks), media_type=obj["content_type"], headers=headers)
+    ascii_name = obj["name"].encode("ascii", "replace").decode().replace('"', "_").replace("\\", "_")
+    headers = {"Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(obj['name'])}",
+               "X-Object-Id": object_id}
+    if obj["checksum_type"] != "composite":
+        headers["X-Object-SHA256"] = obj["checksum"]
+    return await object_response(obj, range_, if_range, headers)
 
 
 # ---------------------------------------------------------------- metadata
@@ -314,17 +229,9 @@ async def patch_metadata(object_id: str, request: Request, user: Principal = Dep
 @router.delete("/{object_id}", status_code=204)
 async def delete_object(object_id: str, user: Principal = Depends(current_user)):
     obj = get_visible_object(object_id, user)
-    if not db.mark_deleting(object_id):
-        # Lost a race with another delete (or the object vanished): re-check for the right code.
-        get_visible_object(object_id, user)
+    if not await storage.delete_object(obj, owner_of(user)):
+        get_visible_object(object_id, user)  # lost a race with another delete: answer with the right code
         raise api_error(409, "conflict", f"object {object_id} changed state during the delete")
-    # No await between mark_deleting() and purge_object() registering the delete as in
-    # progress, so maintenance never mistakes it for a delete left over from a crash.
-    deleted, left_behind = await ops.purge_object(object_id)
-    note = f"; {left_behind} copies on offline workers will be removed when they return" if left_behind else ""
-    by = f" by {user.username}" if config.AUTH_ENABLED else ""
-    db.add_event("object_deleted", f"{obj['name']} ({object_id}) deleted{by}, {deleted} chunk copies removed{note}")
-    log.info("deleted %s: %d copies removed, %d left behind", object_id, deleted, left_behind)
     return Response(status_code=204)
 
 

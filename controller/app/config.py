@@ -1,36 +1,58 @@
-"""Controller settings. Every tunable is read from the environment (see docs/DESIGN.md, Configuration)."""
+"""Controller settings. Every tunable is read from the environment."""
 import os
 
 
 def _int(name: str, default: int) -> int:
-    return int(os.environ.get(name, default))
+    return int(os.environ.get(name) or default)
 
 
 def _float(name: str, default: float) -> float:
-    return float(os.environ.get(name, default))
+    return float(os.environ.get(name) or default)
+
+
+def _bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    return default if not raw else raw not in ("0", "false", "no", "off")
 
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "meta.db")
+PORT = _int("PORT", 8000)
 
-CHUNK_SIZE = _int("CHUNK_SIZE", 1024 * 1024)  # 1 MB, fixed by the spec
-REPLICATION_FACTOR = _int("REPLICATION_FACTOR", 2)  # fixed by the spec
+CHUNK_SIZE = _int("CHUNK_SIZE", 1024 * 1024)
+REPLICATION_FACTOR = _int("REPLICATION_FACTOR", 2)
+CHUNK_PARALLELISM = _int("CHUNK_PARALLELISM", 4)  # chunks in flight per upload or download
+# Admission control. Memory use is about MAX_TRANSFERS * CHUNK_PARALLELISM * 2 MB at most; beyond
+# that, transfers wait up to TRANSFER_WAIT seconds and are then told to come back later (503).
+MAX_TRANSFERS = _int("MAX_TRANSFERS", 64)
+TRANSFER_WAIT = _float("TRANSFER_WAIT", 10.0)
 
 WORKER_TIMEOUT = _float("WORKER_TIMEOUT", 10.0)  # seconds without a heartbeat before a worker is dead
-MAINTENANCE_TICK = _float("MAINTENANCE_TICK", 2.0)  # seconds between maintenance passes
-SCRUB_INTERVAL = _float("SCRUB_INTERVAL", 60.0)  # seconds between full integrity scrubs
+MAINTENANCE_TICK = _float("MAINTENANCE_TICK", 2.0)
+SCRUB_INTERVAL = _float("SCRUB_INTERVAL", 60.0)  # pause between full integrity scrubs
+SCRUB_PAGE = _int("SCRUB_PAGE", 64)  # chunks verified per request to a worker
 # How long a newly dead worker gets to come back before its chunks are copied elsewhere.
-# Avoids copying data around for short restarts, and leaves a visible degraded window in the demo.
 REPAIR_DELAY = _float("REPAIR_DELAY", 15.0)
+REPAIR_BATCH = _int("REPAIR_BATCH", 256)  # chunks repaired per pass
+UPLOAD_TTL = _float("UPLOAD_TTL_HOURS", 24.0) * 3600  # abandoned resumable uploads are removed after this
+TOMBSTONE_TTL = _float("TOMBSTONE_TTL_DAYS", 30.0) * 86400
+MIN_FREE_BYTES = _int("MIN_FREE_BYTES", 256 * 1024 * 1024)  # workers below this get no new chunks
+MAX_EVENTS = _int("MAX_EVENTS", 10_000)
 
 # ---- Authentication (OAuth2 token endpoint + JWT bearer tokens) ----
-AUTH_ENABLED = os.environ.get("AUTH_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
-# HMAC key for signing JWTs. If empty, a random key is generated once and kept in DATA_DIR,
-# so tokens stay valid across controller restarts.
-JWT_SECRET = os.environ.get("JWT_SECRET", "")
+AUTH_ENABLED = _bool("AUTH_ENABLED", True)
+JWT_SECRET = os.environ.get("JWT_SECRET", "")  # empty: generated once and kept in DATA_DIR
 JWT_SECRET_PATH = os.path.join(DATA_DIR, "jwt_secret")
-JWT_TTL = _float("JWT_TTL_MINUTES", 60.0) * 60  # access-token lifetime in seconds
-# Accounts created (or updated) at startup: "name:password:role,name:password:role" (role: admin|user).
-AUTH_USERS = os.environ.get("AUTH_USERS", "")
-# Shared secret between controller and workers for the /internal API (X-Internal-Token header).
-INTERNAL_TOKEN = os.environ.get("INTERNAL_TOKEN", "")
+JWT_TTL = _float("JWT_TTL_MINUTES", 60.0) * 60
+AUTH_USERS = os.environ.get("AUTH_USERS", "")  # "name:password:role,..."
+INTERNAL_TOKEN = os.environ.get("INTERNAL_TOKEN", "")  # shared with the workers
+METRICS_TOKEN = os.environ.get("METRICS_TOKEN", "")  # bearer token for /metrics; empty = open
+
+# ---- Encryption ----
+ENCRYPTION = _bool("ENCRYPTION", True)  # encrypt new objects before they leave the controller
+# 32 bytes, base64. Empty: generated once and kept in DATA_DIR. LOSING IT LOSES EVERY ENCRYPTED OBJECT.
+MASTER_KEY = os.environ.get("MASTER_KEY", "")
+MASTER_KEY_PATH = os.path.join(DATA_DIR, "master.key")
+TLS_CERT = os.environ.get("TLS_CERT", "")
+TLS_KEY = os.environ.get("TLS_KEY", "")
+TLS_CA = os.environ.get("TLS_CA", "")  # CA that signed the workers' certificates

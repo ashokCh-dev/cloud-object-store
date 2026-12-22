@@ -1,101 +1,72 @@
-# Mini Distributed Cloud Object Store: 1 controller, 4 workers, 1+ clients.
-# No Kubernetes (spec §2, §9). Worker container names are fixed so that
-# `docker stop worker2` / `docker start worker2` work as in spec §7.
+# Everything on one machine: 1 controller, 4 workers in 2 racks, 1+ clients.
+# Several machines: see docs/CLUSTER.md and deploy/.
+name: object-store
 
 x-worker: &worker
   build: ./worker
-  restart: "no"            # a stopped worker stays stopped during the demo
+  image: object-store-worker
+  restart: "no"            # a stopped worker stays stopped, so failures can be shown
   depends_on:
     controller:
       condition: service_healthy
-  networks: [objstore]
-  healthcheck:
-    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9000/health', timeout=2)"]
+  healthcheck: &health
+    test: ["CMD", "python", "-m", "app.healthcheck"]
     interval: 5s
-    timeout: 3s
+    timeout: 4s
     retries: 5
-    start_period: 5s
+    start_period: 10s
 
 x-worker-env: &worker-env
   CONTROLLER_URL: http://controller:8000
   HEARTBEAT_INTERVAL: "3"
   INTERNAL_TOKEN: ${INTERNAL_TOKEN:-change-me-internal-secret}
+  METRICS_TOKEN: ${METRICS_TOKEN:-}
 
 services:
   controller:
     build: ./controller
-    container_name: controller
+    image: object-store-controller
     ports:
-      - "8000:8000"
+      - "${PORT:-8800}:8000"
     environment:
-      CHUNK_SIZE: "1048576"
-      REPLICATION_FACTOR: "2"
-      WORKER_TIMEOUT: "10"
-      MAINTENANCE_TICK: "2"
-      SCRUB_INTERVAL: "60"
-      REPAIR_DELAY: "15"       # grace before copying a dead worker's chunks elsewhere
-      # Authentication: OAuth2 token endpoint + JWT bearer tokens (see README, Authentication).
+      REPLICATION_FACTOR: ${REPLICATION_FACTOR:-2}
+      WORKER_TIMEOUT: ${WORKER_TIMEOUT:-10}
+      SCRUB_INTERVAL: ${SCRUB_INTERVAL:-60}
+      REPAIR_DELAY: ${REPAIR_DELAY:-15}   # grace before copying a dead worker's chunks elsewhere
+      MAX_TRANSFERS: ${MAX_TRANSFERS:-64}
+      ENCRYPTION: ${ENCRYPTION:-true}
+      MASTER_KEY: ${MASTER_KEY:-}         # empty: generated once and kept on the volume
       AUTH_ENABLED: ${AUTH_ENABLED:-true}
-      JWT_TTL_MINUTES: "60"
-      JWT_SECRET: ${JWT_SECRET:-}  # empty: a random key is generated and kept on the volume
-      # Demo accounts, name:password:role. Override with AUTH_USERS=... for anything but a demo.
+      JWT_SECRET: ${JWT_SECRET:-}         # empty: generated once and kept on the volume
+      # Demo accounts, name:password:role. Set your own for anything but a demo.
       AUTH_USERS: ${AUTH_USERS:-admin:admin123:admin,alice:alice123:user,bob:bob123:user}
-      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-change-me-internal-secret}  # shared with the workers
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-change-me-internal-secret}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
     volumes:
       - controller-data:/data
-    networks: [objstore]
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
-      interval: 5s
-      timeout: 3s
-      retries: 5
-      start_period: 5s
+    healthcheck: *health
 
   worker1:
     <<: *worker
-    container_name: worker1
-    environment:
-      <<: *worker-env
-      WORKER_ID: worker1
-      WORKER_URL: http://worker1:9000
-    volumes:
-      - worker1-data:/data
-
+    environment: {<<: *worker-env, WORKER_ID: worker1, WORKER_URL: "http://worker1:9000", RACK: rack1}
+    volumes: ["worker1-data:/data"]
   worker2:
     <<: *worker
-    container_name: worker2
-    environment:
-      <<: *worker-env
-      WORKER_ID: worker2
-      WORKER_URL: http://worker2:9000
-    volumes:
-      - worker2-data:/data
-
+    environment: {<<: *worker-env, WORKER_ID: worker2, WORKER_URL: "http://worker2:9000", RACK: rack1}
+    volumes: ["worker2-data:/data"]
   worker3:
     <<: *worker
-    container_name: worker3
-    environment:
-      <<: *worker-env
-      WORKER_ID: worker3
-      WORKER_URL: http://worker3:9000
-    volumes:
-      - worker3-data:/data
-
+    environment: {<<: *worker-env, WORKER_ID: worker3, WORKER_URL: "http://worker3:9000", RACK: rack2}
+    volumes: ["worker3-data:/data"]
   worker4:
     <<: *worker
-    container_name: worker4
-    environment:
-      <<: *worker-env
-      WORKER_ID: worker4
-      WORKER_URL: http://worker4:9000
-    volumes:
-      - worker4-data:/data
+    environment: {<<: *worker-env, WORKER_ID: worker4, WORKER_URL: "http://worker4:9000", RACK: rack2}
+    volumes: ["worker4-data:/data"]
 
-  # No container_name, so `docker compose up -d --scale client=2` gives more clients.
   client:
     build: ./client
-    # Run as the host user so files downloaded into ./demo-data are not owned by root.
-    user: "${UID:-1000}:${GID:-1000}"
+    image: object-store-client
+    user: "${UID:-1000}:${GID:-1000}"   # downloads into ./demo-data are not owned by root
     environment:
       CONTROLLER_URL: http://controller:8000
     volumes:
@@ -103,10 +74,32 @@ services:
     depends_on:
       controller:
         condition: service_healthy
-    networks: [objstore]
 
-networks:
-  objstore:
+  # docker compose --profile monitoring up -d
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    profiles: [monitoring]
+    ports: ["127.0.0.1:${PROMETHEUS_PORT:-9390}:9090"]
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+  grafana:
+    image: grafana/grafana:11.4.0
+    profiles: [monitoring]
+    ports: ["127.0.0.1:${GRAFANA_PORT:-3300}:3000"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/object-store.json
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on: [prometheus]
 
 volumes:
   controller-data:
@@ -114,3 +107,5 @@ volumes:
   worker2-data:
   worker3-data:
   worker4-data:
+  prometheus-data:
+  grafana-data:

@@ -1,6 +1,8 @@
-"""Calls from the controller to worker APIs (spec §6), over one shared httpx client."""
+"""Calls from the controller to worker APIs, over one shared httpx client."""
+import asyncio
 import hashlib
 import logging
+import ssl
 from dataclasses import dataclass
 from typing import Literal
 
@@ -16,10 +18,11 @@ _client: httpx.AsyncClient | None = None
 async def start() -> None:
     global _client
     _client = httpx.AsyncClient(
-        # Workers reject /internal requests without the shared secret.
         headers={"X-Internal-Token": config.INTERNAL_TOKEN} if config.INTERNAL_TOKEN else None,
-        timeout=httpx.Timeout(10.0, connect=2.0),
-        limits=httpx.Limits(max_connections=64, max_keepalive_connections=16),
+        timeout=httpx.Timeout(10.0, connect=2.0, pool=60.0),
+        limits=httpx.Limits(max_connections=128, max_keepalive_connections=32),
+        verify=ssl.create_default_context(cafile=config.TLS_CA) if config.TLS_CA else True,
+        trust_env=False,  # never send chunks through a proxy
     )
 
 
@@ -30,31 +33,28 @@ async def stop() -> None:
         _client = None
 
 
-FetchOutcome = Literal["ok", "corrupt", "missing", "unreachable"]
-
-
 @dataclass
 class ChunkFetch:
-    outcome: FetchOutcome
+    outcome: Literal["ok", "corrupt", "missing", "unreachable"]
     data: bytes = b""
     detail: str = ""
 
 
-async def put_chunk(worker_url: str, chunk_id: str, data: bytes, checksum: str) -> bool:
-    """Store a chunk on a worker. Returns True only if the worker confirmed it (201)."""
+async def _call(method: str, url: str, **kw) -> httpx.Response | None:
+    """One request. None if there was no answer; the error is logged."""
     try:
-        r = await _client.put(
-            f"{worker_url}/internal/chunks/{chunk_id}",
-            content=data,
-            headers={"X-Chunk-Checksum": checksum, "Content-Type": "application/octet-stream"},
-        )
+        return await _client.request(method, url, **kw)
     except httpx.HTTPError as e:
-        log.warning("PUT %s to %s failed: %r", chunk_id, worker_url, e)
-        return False
-    if r.status_code != 201:
+        log.warning("%s %s failed: %r", method, url, e)
+        return None
+
+
+async def put_chunk(worker_url: str, chunk_id: str, data: bytes, checksum: str) -> bool:
+    """Store a chunk on a worker. True only if the worker confirmed it (201)."""
+    r = await _call("PUT", f"{worker_url}/internal/chunks/{chunk_id}", content=data, headers={"X-Chunk-Checksum": checksum})
+    if r is not None and r.status_code != 201:
         log.warning("PUT %s to %s rejected: %s %s", chunk_id, worker_url, r.status_code, r.text[:200])
-        return False
-    return True
+    return r is not None and r.status_code == 201
 
 
 async def get_chunk(worker_url: str, chunk_id: str, expected_checksum: str) -> ChunkFetch:
@@ -64,44 +64,43 @@ async def get_chunk(worker_url: str, chunk_id: str, expected_checksum: str) -> C
     missing     - the worker does not have the chunk (404)
     unreachable - connection error, timeout or any other answer; treated as transient
     """
-    try:
-        r = await _client.get(f"{worker_url}/internal/chunks/{chunk_id}")
-    except httpx.HTTPError as e:
-        return ChunkFetch("unreachable", detail=repr(e))
+    r = await _call("GET", f"{worker_url}/internal/chunks/{chunk_id}")
+    if r is None:
+        return ChunkFetch("unreachable", detail="no answer")
     if r.status_code == 409:
         return ChunkFetch("corrupt", detail="worker reported checksum failure")
     if r.status_code == 404:
         return ChunkFetch("missing", detail="worker does not have the chunk")
     if r.status_code != 200:
         return ChunkFetch("unreachable", detail=f"HTTP {r.status_code}")
-    actual = hashlib.sha256(r.content).hexdigest()
+    actual = await asyncio.to_thread(lambda: hashlib.sha256(r.content).hexdigest())
     if actual != expected_checksum:
         return ChunkFetch("corrupt", detail=f"bytes hash to {actual[:12]}…, expected {expected_checksum[:12]}…")
     return ChunkFetch("ok", data=r.content)
 
 
 async def delete_chunk(worker_url: str, chunk_id: str) -> bool:
-    """Delete a chunk from a worker. True if it is gone (deleted now, or already absent)."""
-    try:
-        r = await _client.delete(f"{worker_url}/internal/chunks/{chunk_id}")
-    except httpx.HTTPError as e:
-        log.warning("DELETE %s on %s failed: %r", chunk_id, worker_url, e)
-        return False
-    return r.status_code in (204, 404)
+    """Delete a chunk. True if it is gone (deleted now, or already absent)."""
+    r = await _call("DELETE", f"{worker_url}/internal/chunks/{chunk_id}")
+    return r is not None and r.status_code in (204, 404)
 
 
-async def list_chunks(worker_url: str, worker_id: str, verify: bool = False) -> list[dict] | None:
-    """The worker's own list of stored chunks, or None if it cannot be reached."""
-    try:
-        r = await _client.get(
-            f"{worker_url}/internal/workers/{worker_id}/chunks",
-            params={"verify": "true" if verify else "false"},
-            timeout=httpx.Timeout(120.0, connect=2.0),  # verify re-hashes every chunk
-        )
-    except httpx.HTTPError as e:
-        log.warning("listing chunks on %s failed: %r", worker_id, e)
+async def quarantine_chunk(worker_url: str, chunk_id: str) -> bool:
+    """Move a chunk nobody knows out of the way without destroying it."""
+    r = await _call("POST", f"{worker_url}/internal/chunks/{chunk_id}/quarantine")
+    return r is not None and r.status_code in (204, 404)
+
+
+async def restore_chunk(worker_url: str, chunk_id: str) -> bool:
+    """Bring a chunk back from quarantine, if the worker still has it there."""
+    r = await _call("POST", f"{worker_url}/internal/chunks/{chunk_id}/restore")
+    return r is not None and r.status_code == 204
+
+
+async def list_chunks(worker_url: str, worker_id: str, after: str, limit: int, verify: bool) -> tuple[list[dict], bool] | None:
+    """One page of the worker's own chunk list and whether it was the last, or None if there was no answer."""
+    r = await _call("GET", f"{worker_url}/internal/workers/{worker_id}/chunks", timeout=httpx.Timeout(30.0, connect=2.0),
+                    params={"after": after, "limit": limit, "verify": "true" if verify else "false"})
+    if r is None or r.status_code != 200:
         return None
-    if r.status_code != 200:
-        log.warning("listing chunks on %s rejected: %s", worker_id, r.status_code)
-        return None
-    return r.json()["chunks"]
+    return r.json()["chunks"], r.json()["last"]

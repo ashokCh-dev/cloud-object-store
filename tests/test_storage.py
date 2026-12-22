@@ -1,0 +1,352 @@
+"""Storage and maintenance against simulated workers: no Docker, no network."""
+import asyncio
+import hashlib
+import os
+import time
+
+import pytest
+
+from app import config, db as _db, maintenance, storage, workers
+from app.chunking import chunk_id
+
+
+class Fleet:
+    """Workers in memory, standing in for the HTTP calls in app.workers."""
+
+    def __init__(self, monkeypatch, n=4):
+        self.disks = {f"worker{i + 1}": {} for i in range(n)}
+        self.quarantined = {w: {} for w in self.disks}
+        self.down: set[str] = set()
+        for w in self.disks:
+            _db.upsert_worker(w, f"http://{w}")
+        for fn in ("put_chunk", "get_chunk", "delete_chunk", "list_chunks", "quarantine_chunk", "restore_chunk"):
+            monkeypatch.setattr(workers, fn, getattr(self, fn))
+
+    def _disk(self, url):
+        w = url.removeprefix("http://")
+        return None if w in self.down else self.disks[w]
+
+    async def put_chunk(self, url, cid, data, checksum):
+        await asyncio.sleep(0)
+        d = self._disk(url)
+        if d is None:
+            return False
+        d[cid] = data
+        return True
+
+    async def get_chunk(self, url, cid, expected):
+        d = self._disk(url)
+        if d is None:
+            return workers.ChunkFetch("unreachable")
+        if cid not in d:
+            return workers.ChunkFetch("missing")
+        ok = hashlib.sha256(d[cid]).hexdigest() == expected
+        return workers.ChunkFetch("ok", d[cid]) if ok else workers.ChunkFetch("corrupt")
+
+    async def delete_chunk(self, url, cid):
+        d = self._disk(url)
+        if d is not None:
+            d.pop(cid, None)
+        return d is not None
+
+    async def list_chunks(self, url, wid, after, limit, verify):
+        d = self._disk(url)
+        if d is None:
+            return None
+        ids = sorted(c for c in d if c > after)
+        sums = {c: hashlib.sha256(d[c]).hexdigest() for c in ids[:limit]}
+        return [{"chunk_id": c, "stored_checksum": s, "actual_checksum": s} for c, s in sums.items()], len(ids) <= limit
+
+    async def quarantine_chunk(self, url, cid):
+        w = url.removeprefix("http://")
+        self.quarantined[w][cid] = self.disks[w].pop(cid)
+        return True
+
+    async def restore_chunk(self, url, cid):
+        w = url.removeprefix("http://")
+        if cid not in self.quarantined[w]:
+            return False
+        self.disks[w][cid] = self.quarantined[w].pop(cid)
+        return True
+
+    def files(self):
+        return sum(len(d) for d in self.disks.values())
+
+
+@pytest.fixture
+def fleet(database, monkeypatch):
+    monkeypatch.setattr(config, "CHUNK_SIZE", 1000)
+    monkeypatch.setattr(config, "REPAIR_DELAY", 0)
+    monkeypatch.setattr(storage, "_slots", None)
+    monkeypatch.setattr(maintenance, "_lock", asyncio.Lock())
+    monkeypatch.setattr(maintenance, "_scrub_lock", asyncio.Lock())
+    return Fleet(monkeypatch)
+
+
+async def blocks(data, size=333):
+    for i in range(0, len(data), size):
+        yield data[i:i + size]
+
+
+async def put(data, **kw):
+    return await storage.put_object("f.bin", "text/plain", {}, "ashok", blocks(data), **kw)
+
+
+async def get(obj, *rng):
+    return b"".join([b async for b in await storage.open_object(obj, *rng)])
+
+
+def kill(fleet, worker):
+    fleet.down.add(worker)
+    _db.execute("UPDATE workers SET status = 'dead' WHERE id = ?", (worker,))
+
+
+def copies(obj):
+    return [len(storage.available(c["replicas"])) for c in _db.object_chunks(obj["id"])]
+
+
+@pytest.mark.parametrize("size", [0, 1, 999, 1000, 1001, 25_500])
+def test_round_trip_is_encrypted_and_replicated(fleet, size):
+    data = os.urandom(size)
+
+    async def run():
+        obj = await put(data)
+        assert obj["checksum"] == hashlib.sha256(data).hexdigest() and obj["size"] == size
+        assert await get(obj) == data
+        assert copies(obj) == [2] * obj["num_chunks"]
+        if size > 100:
+            stored = b"".join(b for d in fleet.disks.values() for b in d.values())
+            assert data[:50] not in stored
+        assert not storage.readers
+    asyncio.run(run())
+
+
+def test_ranges(fleet):
+    data = os.urandom(5500)
+
+    async def run():
+        obj = await put(data)
+        for a, b in [(0, 0), (0, 5499), (999, 1000), (1000, 1999), (2500, 4200), (5499, 5499)]:
+            assert await get(obj, a, b) == data[a:b + 1]
+    asyncio.run(run())
+
+
+def test_upload_survives_one_failing_worker_and_rolls_back_when_it_cannot(fleet):
+    async def run():
+        fleet.down = {"worker2"}  # not noticed as dead yet
+        assert await get(await put(b"x" * 9000)) == b"x" * 9000
+        before = fleet.files()
+        fleet.down = {"worker1", "worker2", "worker3"}
+        with pytest.raises(storage.StorageError) as e:
+            await put(b"y" * 9000)
+        assert e.value.status == 503
+        assert fleet.files() == before
+        assert _db.query_one("SELECT COUNT(*) AS n FROM objects")["n"] == 1
+    asyncio.run(run())
+
+
+def test_failing_source_stores_nothing(fleet):
+    async def broken():
+        yield b"a" * 5000
+        raise RuntimeError("client went away")
+
+    async def run():
+        with pytest.raises(RuntimeError):
+            await storage.put_object("f", "t", {}, None, broken())
+        assert fleet.files() == 0 and storage._slots._value == config.MAX_TRANSFERS
+    asyncio.run(run())
+
+
+def test_scrub_does_not_forget_an_upload_that_finishes_meanwhile(fleet):
+    """Regression: chunks stored after the worker made its list were treated as missing."""
+    async def run():
+        real, made = fleet.list_chunks, []
+
+        async def slow_list(*a, **kw):
+            page = await real(*a, **kw)
+            if not made:
+                made.append(await put(b"z" * 5000))
+            return page
+        workers.list_chunks = slow_list
+        for w in fleet.disks:
+            await maintenance.reconcile_worker(w, "scrub")
+        assert copies(made[0]) == [2] * 5
+    asyncio.run(run())
+
+
+def test_unknown_chunks_are_quarantined_and_come_back(fleet):
+    """Regression: with a lost or outdated database, every chunk was deleted."""
+    async def run():
+        obj = await put(b"q" * 5000)
+        rows = [_db.query(f"SELECT * FROM {t}") for t in ("objects", "chunks", "replicas")]
+        _db.execute("DELETE FROM objects")  # what an older database looks like
+        for w in fleet.disks:
+            await maintenance.reconcile_worker(w, "scrub")
+        assert fleet.files() == 0 and sum(map(len, fleet.quarantined.values())) == 10
+        for table, content in zip(("objects", "chunks", "replicas"), rows):  # the right database returns
+            for r in content:
+                _db.execute(f"INSERT INTO {table} VALUES ({','.join('?' * len(r))})", tuple(r))
+        for w in fleet.disks:
+            await maintenance.reconcile_worker(w, "scrub")
+        assert await get(obj) == b"q" * 5000 and copies(obj) == [2] * 5
+    asyncio.run(run())
+
+
+def test_deleted_object_on_a_returning_worker_is_destroyed(fleet):
+    async def run():
+        obj = await put(b"d" * 6000)
+        kill(fleet, "worker1")
+        await storage.delete_object(_db.get_object(obj["id"]), None)
+        left = len(fleet.disks["worker1"])
+        assert left and fleet.files() == left
+        fleet.down.clear()
+        _db.upsert_worker("worker1", "http://worker1")
+        report = await maintenance.reconcile_worker("worker1", "registered")
+        assert report["orphans_removed"] == left and fleet.files() == 0
+    asyncio.run(run())
+
+
+def test_failure_repair_return_and_trim(fleet):
+    async def run():
+        obj = await put(b"r" * 20_000)
+        kill(fleet, "worker2")
+        assert min(copies(obj)) == 1 and await get(obj) == b"r" * 20_000
+        await maintenance._repair()
+        assert set(copies(obj)) == {2}
+        fleet.down.clear()
+        _db.upsert_worker("worker2", "http://worker2")
+        maintenance._unverified.add("worker2")
+        assert max(copies(obj)) == 3
+        await maintenance._repair()
+        assert max(copies(obj)) == 3, "nothing is trimmed on the word of an unchecked worker"
+        await maintenance._repair_pass()
+        assert set(copies(obj)) == {2} and fleet.files() == 40 and not maintenance._unverified
+    asyncio.run(run())
+
+
+def test_corruption_is_never_returned_and_is_repaired(fleet):
+    async def run():
+        data = os.urandom(3000)
+        obj = await put(data)
+        chunk = _db.object_chunks(obj["id"])[1]
+        first, second = (r["worker_id"] for r in storage.read_candidates(chunk))
+        fleet.disks[first][chunk["id"]] = b"garbage"
+        assert await get(obj) == data
+        await maintenance._repair()
+        assert copies(obj) == [2, 2, 2]
+        for r in _db.object_chunks(obj["id"])[1]["replicas"]:
+            fleet.disks[r["worker_id"]][chunk["id"]] = b"garbage"
+        with pytest.raises(storage.ChunkUnavailable):
+            await get(obj)
+        await maintenance._repair()
+        assert sum(chunk["id"] in d for d in fleet.disks.values()) == 2, "the last copies are kept"
+        with pytest.raises(storage.StorageError):
+            await get(obj)
+        assert not storage.readers
+    asyncio.run(run())
+
+
+def test_parts_can_be_replaced_reordered_and_left_out(fleet):
+    async def run():
+        up = _db.get_object(storage.begin_upload("big", "t", {}, "ashok"))
+        await storage.put_part(up, 2, blocks(b"B" * 2500))
+        await storage.put_part(up, 1, blocks(b"old" * 900))
+        await storage.put_part(up, 1, blocks(b"A" * 1500))
+        await storage.put_part(up, 3, blocks(b"C" * 10))
+        for w in fleet.disks:  # chunks of an unfinished upload are left alone
+            assert not (await maintenance.reconcile_worker(w, "scrub"))["orphans_removed"]
+        with pytest.raises(storage.StorageError):
+            await storage.complete_upload(up, [1, 4])
+        done = await storage.complete_upload(up, [1, 2])
+        assert await get(done) == b"A" * 1500 + b"B" * 2500
+        assert await get(done, 1400, 1600) == b"A" * 100 + b"B" * 101
+        assert done["checksum_type"] == "composite" and fleet.files() == 2 * done["num_chunks"]
+        with pytest.raises(storage.StorageError):
+            await storage.put_part(up, 1, blocks(b"late"))
+        assert fleet.files() == 2 * done["num_chunks"]
+    asyncio.run(run())
+
+
+def test_overwriting_a_key_waits_for_running_downloads(fleet):
+    async def run():
+        _db.create_bucket("b", "ashok")
+        old = await put(b"1" * 9000, bucket="b", s3_key="k")
+        reading = await storage.open_object(old)
+        first = await anext(reading)
+        new = await put(b"2" * 100, bucket="b", s3_key="k")
+        assert _db.get_by_key("b", "k")["id"] == new["id"]
+        assert first + b"".join([b async for b in reading]) == b"1" * 9000
+        await maintenance._cleanup()
+        assert _db.get_object(old["id"]) is None and fleet.files() == 2
+    asyncio.run(run())
+
+
+def test_crash_leftovers_and_abandoned_uploads_are_removed(fleet):
+    async def run():
+        _db.create_object("00000000-0000-4000-8000-000000000000", "x", "t", {}, None, "pending", None)
+        up = storage.begin_upload("old", "t", {}, None)
+        await storage.put_part(_db.get_object(up), 1, blocks(b"x" * 100))
+        _db.execute("UPDATE objects SET touched = 0")
+        await maintenance._cleanup()
+        assert _db.query_one("SELECT COUNT(*) AS n FROM objects")["n"] == 0 and fleet.files() == 0
+    asyncio.run(run())
+
+
+def test_too_many_transfers_are_turned_away(fleet, monkeypatch):
+    monkeypatch.setattr(config, "MAX_TRANSFERS", 1)
+    monkeypatch.setattr(config, "TRANSFER_WAIT", 0.05)
+
+    async def run():
+        obj = await put(b"x" * 100)
+        holding = await storage.open_object(obj)
+        with pytest.raises(storage.StorageError) as e:
+            await put(b"y")
+        assert e.value.code == "slow_down"
+        await holding.close()
+        await put(b"y")
+    asyncio.run(run())
+
+
+def test_checking_a_big_object_is_fast(fleet):
+    """Regression: the time grew with the square of the object's size (26 s for 2000 chunks)."""
+    async def run():
+        oid = "11111111-1111-4111-8111-111111111111"
+        _db.create_object(oid, "big", "t", {}, None, "pending", None)
+        sha = hashlib.sha256(b"c").hexdigest()
+        ids = [chunk_id(oid, i) for i in range(4000)]
+        fleet.disks["worker1"] = dict.fromkeys(ids, b"c")
+        _db.finish_object(oid, storage.Stored([storage.StoredChunk(c, 1, sha, ["worker1", "worker2"]) for c in ids], 4000), "e")
+        start = time.perf_counter()
+        report = await maintenance.reconcile_worker("worker1", "scrub")
+        assert report["verified"] == 4000 and time.perf_counter() - start < 5
+    asyncio.run(run())
+
+
+def test_same_worker_id_on_two_machines_is_refused(database):
+    database.upsert_worker("w", "http://10.0.0.1:9000")
+    with pytest.raises(database.Conflict):
+        database.upsert_worker("w", "http://10.0.0.2:9000")
+    database.execute("UPDATE workers SET status = 'dead'")
+    assert database.upsert_worker("w", "http://10.0.0.2:9000") == "dead"
+
+
+def test_bucket_listing_with_prefix_delimiter_and_pages(database):
+    database.create_bucket("b", "u")
+    keys = ["a.txt", "img/1.png", "img/2.png", "img/sub/3.png", "note", "z/1"]
+    for i, k in enumerate(keys):
+        oid = f"id{i}"
+        database.create_object(oid, k, "t", {}, "u", "pending", None, "b", k)
+        database.finish_object(oid, storage.Stored(), "e")
+
+    def every(prefix="", delimiter="", limit=2):
+        objs, prefixes, after = [], [], ""
+        while after is not None:
+            o, p, after = database.list_keys("b", prefix, after, delimiter, limit)
+            assert len(o) + len(p) <= limit
+            objs += [x["key"] for x in o]
+            prefixes += p
+        return objs, prefixes
+    assert every() == (keys, [])
+    assert every(delimiter="/") == (["a.txt", "note"], ["img/", "z/"])
+    assert every("img/", "/") == (["img/1.png", "img/2.png"], ["img/sub/"])
+    assert every("nothing") == ([], [])

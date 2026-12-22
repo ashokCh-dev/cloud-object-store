@@ -1,60 +1,41 @@
-"""Splitting objects into fixed-size chunks (spec §4). Pure functions, no I/O of their own."""
-from typing import BinaryIO, Iterator
+"""Splitting objects into fixed-size chunks. No I/O of its own."""
+from typing import AsyncIterable, AsyncIterator
 
-# Chunk ids are "<object_id>-<idx:05d>". The worker validates this exact shape.
-INDEX_DIGITS = 5
-MAX_CHUNKS = 10**INDEX_DIGITS  # 100,000 chunks = ~97 GB at 1 MB, far beyond this project
-
-
-def chunk_id(object_id: str, idx: int) -> str:
-    if not 0 <= idx < MAX_CHUNKS:
-        raise ValueError(f"chunk index {idx} out of range")
-    return f"{object_id}-{idx:0{INDEX_DIGITS}d}"
+# Chunk ids are "<object_id>-<seq:08d>". seq is unique within the object, so re-uploading a
+# part never reuses the id of a chunk that is still referenced. The worker validates this shape.
+SEQ_DIGITS = 8
 
 
-def object_id_of(chunk_id_: str) -> str:
-    """The object id is everything before the last '-'."""
-    return chunk_id_.rsplit("-", 1)[0]
+def chunk_id(object_id: str, seq: int) -> str:
+    if not 0 <= seq < 10**SEQ_DIGITS:
+        raise ValueError(f"chunk number {seq} out of range")
+    return f"{object_id}-{seq:0{SEQ_DIGITS}d}"
 
 
-def index_of(chunk_id_: str) -> int:
-    return int(chunk_id_.rsplit("-", 1)[1])
+def object_id_of(cid: str) -> str:
+    return cid.rsplit("-", 1)[0]
 
 
-def read_chunk(f: BinaryIO, chunk_size: int) -> bytes:
-    """Read exactly chunk_size bytes, or fewer only at end of file.
+def seq_of(cid: str) -> int:
+    return int(cid.rsplit("-", 1)[1])
 
-    A single f.read(n) may return less than n even before EOF (pipes, sockets),
-    so keep reading until the chunk is full or the stream is exhausted.
+
+async def rechunk(source: AsyncIterable[bytes], chunk_size: int) -> AsyncIterator[bytes]:
+    """Regroup blocks of any size into chunks of exactly chunk_size (the last may be smaller).
+
+    An empty stream yields nothing: a 0-byte object has 0 chunks.
     """
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
-    parts: list[bytes] = []
-    remaining = chunk_size
-    while remaining > 0:
-        part = f.read(remaining)
-        if not part:
-            break
-        parts.append(part)
-        remaining -= len(part)
-    return b"".join(parts)
-
-
-def iter_chunks(f: BinaryIO, chunk_size: int) -> Iterator[tuple[int, bytes]]:
-    """Yield (index, data) for each chunk. Every chunk is chunk_size bytes except possibly the last.
-
-    An empty stream yields nothing (a 0-byte object has 0 chunks).
-    """
-    idx = 0
-    while True:
-        data = read_chunk(f, chunk_size)
-        if not data:
-            return
-        yield idx, data
-        idx += 1
-        if len(data) < chunk_size:
-            return
+    buf = bytearray()
+    async for block in source:
+        buf += block
+        while len(buf) >= chunk_size:
+            yield bytes(buf[:chunk_size])
+            del buf[:chunk_size]
+    if buf:
+        yield bytes(buf)
 
 
 def expected_chunk_count(size: int, chunk_size: int) -> int:
-    return -(-size // chunk_size)  # ceiling division; 0 for size 0
+    return -(-size // chunk_size)

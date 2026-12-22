@@ -1,14 +1,26 @@
-"""Worker settings, read from the environment (see docs/DESIGN.md, Configuration)."""
+"""Worker settings, read from the environment."""
 import os
+import socket
 
-WORKER_ID = os.environ.get("WORKER_ID", "worker-local")
-WORKER_URL = os.environ.get("WORKER_URL", "http://localhost:9000")
-CONTROLLER_URL = os.environ.get("CONTROLLER_URL", "http://controller:8000")
+PORT = int(os.environ.get("PORT") or 9000)
+WORKER_ID = os.environ.get("WORKER_ID") or socket.gethostname()
+# The address the controller uses to reach this worker. On another machine, that machine's address.
+WORKER_URL = (os.environ.get("WORKER_URL") or f"http://localhost:{PORT}").rstrip("/")
+CONTROLLER_URL = (os.environ.get("CONTROLLER_URL") or "http://controller:8000").rstrip("/")
+# Workers with the same label fail together (same machine, rack or room). Copies avoid sharing one.
+RACK = os.environ.get("RACK", "")
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 CHUNK_DIR = os.path.join(DATA_DIR, "chunks")
+QUARANTINE_DIR = os.path.join(DATA_DIR, "quarantine")
+CLUSTER_FILE = os.path.join(DATA_DIR, "cluster_id")
+CAPACITY_BYTES = int(os.environ.get("CAPACITY_BYTES") or 0)  # how much this worker may store; 0 = the whole disk
+QUARANTINE_TTL = float(os.environ.get("QUARANTINE_TTL_DAYS") or 7) * 86400
 
-HEARTBEAT_INTERVAL = float(os.environ.get("HEARTBEAT_INTERVAL", 3.0))
+HEARTBEAT_INTERVAL = float(os.environ.get("HEARTBEAT_INTERVAL") or 3.0)
 
-# Shared secret with the controller: every /internal request must carry it (X-Internal-Token).
-INTERNAL_TOKEN = os.environ.get("INTERNAL_TOKEN", "")
+INTERNAL_TOKEN = os.environ.get("INTERNAL_TOKEN", "")  # shared with the controller
+METRICS_TOKEN = os.environ.get("METRICS_TOKEN", "")
+TLS_CERT = os.environ.get("TLS_CERT", "")
+TLS_KEY = os.environ.get("TLS_KEY", "")
+TLS_CA = os.environ.get("TLS_CA", "")  # CA that signed the controller's certificate

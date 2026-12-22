@@ -6,9 +6,10 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, generate_latest
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -18,6 +19,10 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 logging.getLogger("httpx").setLevel(logging.WARNING)  # otherwise every heartbeat is logged
 log = logging.getLogger("worker")
 
+OPS = Counter("objstore_worker_chunk_ops_total", "Chunk operations", ["op", "status"])
+Gauge("objstore_worker_stored_chunks", "Chunks on disk").set_function(store.count)
+Gauge("objstore_worker_stored_bytes", "Bytes on disk").set_function(store.used_bytes)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -25,7 +30,7 @@ async def lifespan(app: FastAPI):
     if not config.INTERNAL_TOKEN:
         log.warning("INTERNAL_TOKEN is empty: the chunk API is open to every container on the network")
     # Start registration in the background and return at once, so the server is
-    # listening before the controller learns about us (docs/DESIGN.md).
+    # listening before the controller learns about us.
     task = asyncio.create_task(heartbeat.run())
     yield
     task.cancel()
@@ -33,7 +38,7 @@ async def lifespan(app: FastAPI):
         await task
 
 
-app = FastAPI(title=f"Mini Object Store — {config.WORKER_ID}", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title=f"Mini Object Store — {config.WORKER_ID}", version="1.0.0", lifespan=lifespan)
 
 
 # ---- JSON errors: {"error": code, "message": text} ----
@@ -61,7 +66,10 @@ async def require_internal_token(request: Request, call_next):
     if (config.INTERNAL_TOKEN and request.url.path.startswith("/internal/")
             and not hmac.compare_digest(request.headers.get("x-internal-token", ""), config.INTERNAL_TOKEN)):
         return JSONResponse(status_code=401, content={"error": "unauthorized", "message": "missing or wrong X-Internal-Token"})
-    return await call_next(request)
+    response = await call_next(request)
+    if request.url.path.startswith("/internal/"):
+        OPS.labels(request.method.lower(), response.status_code).inc()
+    return response
 
 
 def _check_id(chunk_id: str) -> None:
@@ -81,6 +89,13 @@ def health() -> dict:
     }
 
 
+@app.get("/metrics", include_in_schema=False)
+def metrics(authorization: str | None = Header(default=None)) -> Response:
+    if config.METRICS_TOKEN and not hmac.compare_digest(authorization or "", f"Bearer {config.METRICS_TOKEN}"):
+        raise _error(401, "unauthorized", "metrics need 'Authorization: Bearer <METRICS_TOKEN>'")
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
 @app.put("/internal/chunks/{chunk_id}", status_code=201)
 async def put_chunk(chunk_id: str, request: Request, x_chunk_checksum: str | None = Header(default=None)):
     _check_id(chunk_id)
@@ -91,7 +106,11 @@ async def put_chunk(chunk_id: str, request: Request, x_chunk_checksum: str | Non
         checksum = await run_in_threadpool(store.write, chunk_id, data, x_chunk_checksum)
     except store.ChecksumMismatch as e:
         raise _error(400, "checksum_mismatch", str(e))
-    log.info("stored chunk %s (%d bytes)", chunk_id, len(data))
+    except store.StoreFull as e:
+        raise _error(507, "worker_full", str(e))
+    except OSError as e:
+        log.error("cannot store %s: %s", chunk_id, e)
+        raise _error(507, "write_failed", str(e))
     return {"chunk_id": chunk_id, "size": len(data), "checksum": checksum}
 
 
@@ -116,13 +135,30 @@ async def delete_chunk(chunk_id: str):
     _check_id(chunk_id)
     if not await run_in_threadpool(store.delete, chunk_id):
         raise _error(404, "chunk_not_found", f"chunk {chunk_id} is not stored on {config.WORKER_ID}")
-    log.info("deleted chunk %s", chunk_id)
+    return Response(status_code=204)
+
+
+@app.post("/internal/chunks/{chunk_id}/quarantine", status_code=204)
+async def quarantine_chunk(chunk_id: str):
+    _check_id(chunk_id)
+    if not await run_in_threadpool(store.quarantine, chunk_id):
+        raise _error(404, "chunk_not_found", f"chunk {chunk_id} is not stored on {config.WORKER_ID}")
+    log.warning("chunk %s is unknown to the controller; moved to quarantine", chunk_id)
+    return Response(status_code=204)
+
+
+@app.post("/internal/chunks/{chunk_id}/restore", status_code=204)
+async def restore_chunk(chunk_id: str):
+    _check_id(chunk_id)
+    if not await run_in_threadpool(store.restore, chunk_id):
+        raise _error(404, "chunk_not_found", f"chunk {chunk_id} is not in quarantine on {config.WORKER_ID}")
+    log.info("chunk %s restored from quarantine", chunk_id)
     return Response(status_code=204)
 
 
 @app.get("/internal/workers/{worker_id}/chunks")
-async def list_chunks(worker_id: str, verify: bool = False):
+async def list_chunks(worker_id: str, after: str = "", limit: int = Query(default=1000, ge=1, le=1000), verify: bool = False):
     if worker_id != config.WORKER_ID:
         raise _error(404, "worker_not_found", f"this is {config.WORKER_ID}, not {worker_id}")
-    chunks = await run_in_threadpool(store.list_chunks, verify)
-    return {"worker_id": config.WORKER_ID, "count": len(chunks), "verified": verify, "chunks": chunks}
+    chunks, last = await run_in_threadpool(store.list_chunks, after, limit, verify)
+    return {"worker_id": config.WORKER_ID, "count": len(chunks), "verified": verify, "last": last, "chunks": chunks}

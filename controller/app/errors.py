@@ -6,6 +6,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from .storage import StorageError
+
 log = logging.getLogger("controller.errors")
 
 _DEFAULT_CODES = {
@@ -34,6 +36,11 @@ def install(app: FastAPI) -> None:
             body = {"error": _DEFAULT_CODES.get(exc.status_code, "http_error"), "message": str(exc.detail)}
         return JSONResponse(status_code=exc.status_code, content=body, headers=getattr(exc, "headers", None))
 
+    @app.exception_handler(StorageError)
+    async def storage_error(request: Request, exc: StorageError):
+        return JSONResponse(status_code=exc.status, content={"error": exc.code, "message": exc.message},
+                            headers={"Retry-After": "5"} if exc.status == 503 else None)
+
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError):
         problems = "; ".join(
@@ -44,4 +51,4 @@ def install(app: FastAPI) -> None:
     @app.exception_handler(Exception)
     async def unhandled(request: Request, exc: Exception):
         log.exception("unhandled error on %s %s", request.method, request.url.path)
-        return JSONResponse(status_code=500, content={"error": "internal_error", "message": str(exc)})
+        return JSONResponse(status_code=500, content={"error": "internal_error", "message": "internal error; see the controller log"})

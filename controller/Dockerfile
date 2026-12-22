@@ -7,5 +7,5 @@ COPY app ./app
 RUN mkdir -p /data
 VOLUME /data
 EXPOSE 8000
-# One process only: the maintenance loop and its locks live in this process (docs/DESIGN.md).
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+# Runs one process only: the maintenance loop and its locks live in it.
+CMD ["python", "-m", "app.serve"]

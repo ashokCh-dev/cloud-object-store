@@ -1,109 +1,33 @@
-"""End-to-end tests against the running Docker Compose stack.
+"""End-to-end tests of the running Docker Compose stack: objects, failures, integrity, access control.
 
     docker compose up -d --build
     python3 -m pytest tests/test_e2e.py -v
 
-These tests stop/start worker containers and corrupt chunk files with
-`docker exec`, exactly like the demo. Each test waits for a healthy cluster
-first and deletes the objects it created. Skipped if the controller is not
-reachable at $E2E_URL (default http://localhost:8000).
+These tests stop and start workers and damage chunk files. Each one waits for a healthy cluster
+first and deletes what it created. They are skipped if no controller answers at $E2E_URL.
 """
 import hashlib
 import json
 import os
-import subprocess
 import time
 
 import pytest
 
-httpx = pytest.importorskip("httpx")
-
-BASE = os.environ.get("E2E_URL", "http://localhost:8000").rstrip("/")
-API = f"{BASE}/api/v1"
-MB = 1024 * 1024
-WORKERS = ["worker1", "worker2", "worker3", "worker4"]
-
-try:
-    httpx.get(f"{BASE}/health", timeout=2).raise_for_status()
-except Exception:  # noqa: BLE001
-    pytest.skip(f"controller not reachable at {BASE}; start the stack first", allow_module_level=True)
+from e2e import (API, BASE, INTERNAL, MB, RACKS, USERS, WORKERS, bearer, chunk_files, compose, corrupt, download, events_since,
+                 healthy, http, httpx, login, meta, now_iso, status, wait_for)
 
 pytestmark = pytest.mark.e2e
-
-# The stack runs with authentication on: these tests act as the admin account
-# (it can see every object and use the cluster endpoints).
-ADMIN = (os.environ.get("E2E_ADMIN_USER", "admin"), os.environ.get("E2E_ADMIN_PASSWORD", "admin123"))
-
-
-def login(username: str, password: str) -> str:
-    r = httpx.post(f"{API}/auth/token", data={"grant_type": "password", "username": username, "password": password},
-                   timeout=10)
-    assert r.status_code == 200, r.text
-    return r.json()["access_token"]
-
-
-def bearer(token: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}"}
-
-
-_auth_on = httpx.get(f"{API}/auth/config", timeout=5).json()["auth_enabled"]
-http = httpx.Client(headers=bearer(login(*ADMIN)) if _auth_on else {}, timeout=60)
-
-
-# ---------------------------------------------------------------- helpers
-
-def status() -> dict:
-    return http.get(f"{API}/cluster/status", timeout=10).json()
-
-
-def wait_for(predicate, timeout: float = 90, what: str = "condition") -> dict:
-    deadline = time.time() + timeout
-    while True:
-        s = status()
-        if predicate(s):
-            return s
-        if time.time() > deadline:
-            raise AssertionError(f"timed out waiting for {what}; last status: {json.dumps(s)[:600]}")
-        time.sleep(0.5)
-
-
-def healthy(s: dict) -> bool:
-    return (s["workers_alive"] == 4 and s["replication_factor_maintained"]
-            and s["corrupt_replicas"] == 0 and s["chunks"]["over_replicated"] == 0)
-
-
-def docker(*args: str, check: bool = True) -> str:
-    return subprocess.run(["docker", *args], check=check, capture_output=True, text=True).stdout
-
-
-def events_since(ts: str) -> list[dict]:
-    evs = http.get(f"{API}/cluster/events", params={"limit": 200}, timeout=10).json()["events"]
-    return [e for e in evs if e["ts"] > ts]
-
-
-def now_iso() -> str:
-    return http.get(f"{API}/cluster/events", params={"limit": 1}, timeout=10).json()["events"][0]["ts"]
-
-
-def chunk_files(worker: str, object_id: str) -> int:
-    out = docker("exec", worker, "sh", "-c", f"ls /data/chunks | grep -v sha256 | grep -c '^{object_id}' || true")
-    return int(out.strip() or 0)
-
-
-def corrupt(worker: str, chunk_id: str) -> None:
-    docker("exec", worker, "sh", "-c",
-           f"printf 'E2E-CORRUPTION' | dd of=/data/chunks/{chunk_id} bs=1 seek=0 conv=notrunc 2>/dev/null")
 
 
 @pytest.fixture(autouse=True)
 def cluster_healthy():
     """Every test starts (and leaves) all workers running with a fully replicated cluster."""
-    for w in WORKERS:
-        docker("start", w, check=False)
+    if status()["workers_alive"] < 4:
+        compose("start", *WORKERS)
     wait_for(healthy, what="a healthy cluster before the test")
     yield
-    for w in WORKERS:
-        docker("start", w, check=False)
+    if status()["workers_alive"] < 4:
+        compose("start", *WORKERS)
 
 
 @pytest.fixture
@@ -122,18 +46,6 @@ def store():
     yield upload
     for oid in created:
         http.delete(f"{API}/objects/{oid}", timeout=60)
-
-
-def download(oid: str) -> bytes:
-    r = http.get(f"{API}/objects/{oid}", timeout=120)
-    assert r.status_code == 200, r.text
-    return r.content
-
-
-def meta(oid: str) -> dict:
-    r = http.get(f"{API}/objects/{oid}/metadata", timeout=10)
-    assert r.status_code == 200, r.text
-    return r.json()
 
 
 # ---------------------------------------------------------------- object storage
@@ -170,7 +82,7 @@ def test_chunking_distribution_and_replication(store):
     used = set()
     for c in m["chunks"]:
         holders = [r["worker_id"] for r in c["replicas"] if r["state"] == "ok"]
-        assert len(holders) == 2 and len(set(holders)) == 2, c
+        assert len({RACKS[w] for w in holders}) == 2, "the two copies must be in different racks"
         used.update(holders)
     assert used == set(WORKERS), "chunks should be spread over all 4 workers"
     on_disk = sum(chunk_files(w, m["id"]) for w in WORKERS)
@@ -225,7 +137,7 @@ def test_worker_failure_and_recovery(store):
     m = store(data, name="survivor.bin")
     t0 = now_iso()
     try:
-        docker("stop", "worker2")
+        compose("stop", "worker2")
         s = wait_for(lambda s: s["workers_alive"] == 3, timeout=30, what="worker2 to be marked dead")
         assert not s["replication_factor_maintained"], "losing a worker must show RF not maintained"
         assert s["chunks"]["unavailable"] == 0
@@ -237,12 +149,33 @@ def test_worker_failure_and_recovery(store):
             assert len(live) == 2 and "worker2" not in {r["worker_id"] for r in live}
         assert download(m["id"]) == data
     finally:
-        docker("start", "worker2")
+        compose("start", "worker2")
     wait_for(healthy, timeout=60, what="worker2 to return and extra copies to be trimmed")
     types = [e["type"] for e in events_since(t0)]
     for expected in ("worker_dead", "re_replicated", "worker_returned", "worker_reconciled", "trimmed"):
         assert expected in types, f"missing event {expected}: {types}"
     assert download(m["id"]) == data
+
+
+def test_losing_a_whole_rack_keeps_every_object_readable(store):
+    data = os.urandom(int(5.5 * MB))
+    m = store(data)
+    try:
+        compose("stop", "worker1", "worker2")
+        s = wait_for(lambda s: s["workers_alive"] == 2, timeout=30, what="rack1 to be marked dead")
+        assert s["chunks"]["unavailable"] == 0 and download(m["id"]) == data
+    finally:
+        compose("start", "worker1", "worker2")
+    wait_for(healthy, timeout=90, what="rack1 to return")
+    for c in meta(m["id"])["chunks"]:
+        assert len({r["rack"] for r in c["replicas"] if r["state"] == "ok"}) == 2
+
+
+def test_a_worker_of_another_cluster_is_refused():
+    r = httpx.post(f"{BASE}/internal/workers/register", headers=INTERNAL, timeout=10,
+                   json={"worker_id": "stray", "url": "http://stray:9000", "cluster_id": "another-cluster"})
+    assert r.status_code == 409 and r.json()["error"] == "wrong_cluster"
+    assert "stray" not in {w["id"] for w in status()["workers"]}
 
 
 # ---------------------------------------------------------------- integrity
@@ -297,16 +230,11 @@ def test_both_copies_corrupt_never_returns_bad_data(store):
 
 # ---------------------------------------------------------------- authentication and ownership
 
-auth_only = pytest.mark.skipif(not _auth_on, reason="the stack runs with AUTH_ENABLED=false")
-USERS = {"alice": "alice123", "bob": "bob123"}
-
-
 def _b64(data: bytes) -> str:
     import base64
     return base64.urlsafe_b64encode(data).decode().rstrip("=")
 
 
-@auth_only
 def test_requests_without_a_token_are_rejected():
     for method, path in [("GET", "/objects"), ("POST", "/objects"), ("GET", "/objects/x"),
                          ("GET", "/objects/x/metadata"), ("PATCH", "/objects/x/metadata"),
@@ -318,7 +246,6 @@ def test_requests_without_a_token_are_rejected():
     assert httpx.get(f"{BASE}/health", timeout=5).status_code == 200  # health and the console stay public
 
 
-@auth_only
 def test_token_endpoint_grants_and_errors():
     tok = lambda **d: httpx.post(f"{API}/auth/token", data=d, timeout=10)  # noqa: E731
     r = tok(grant_type="password", username="alice", password=USERS["alice"])
@@ -340,7 +267,6 @@ def test_token_endpoint_grants_and_errors():
     assert tok(grant_type="implicit").json()["error"] == "unsupported_grant_type"
 
 
-@auth_only
 def test_forged_and_tampered_tokens_are_rejected():
     import hashlib as _h
     import hmac as _hmac
@@ -355,7 +281,6 @@ def test_forged_and_tampered_tokens_are_rejected():
         assert httpx.get(f"{API}/cluster/status", headers=bearer(token), timeout=10).status_code == 401
 
 
-@auth_only
 def test_users_only_see_their_own_objects():
     alice, bob = bearer(login("alice", USERS["alice"])), bearer(login("bob", USERS["bob"]))
     r = httpx.post(f"{API}/objects", files={"file": ("diary.txt", b"alice's private notes")}, headers=alice, timeout=30)
@@ -378,7 +303,6 @@ def test_users_only_see_their_own_objects():
         assert httpx.delete(f"{API}/objects/{oid}", headers=alice, timeout=30).status_code == 204
 
 
-@auth_only
 def test_cluster_endpoints_are_admin_only():
     user = bearer(login("bob", USERS["bob"]))
     for method, path in [("GET", "/cluster/status"), ("GET", "/cluster/events"), ("POST", "/admin/scrub")]:
@@ -387,7 +311,6 @@ def test_cluster_endpoints_are_admin_only():
     assert http.get(f"{API}/cluster/status").status_code == 200
 
 
-@auth_only
 def test_internal_api_requires_the_shared_secret():
     # Nobody but a worker can register a worker with the controller...
     r = httpx.post(f"{BASE}/internal/workers/register", json={"worker_id": "fake", "url": "http://fake:9000"}, timeout=10)
@@ -395,4 +318,4 @@ def test_internal_api_requires_the_shared_secret():
     # ...and no other container can read chunks from a worker directly, bypassing ownership.
     probe = ("import httpx; print(httpx.get('http://worker1:9000/internal/workers/worker1/chunks').status_code,"
              " httpx.get('http://worker1:9000/health').status_code)")
-    assert docker("compose", "exec", "-T", "client", "python", "-c", probe).split() == ["401", "200"]
+    assert compose("exec", "-T", "client", "python", "-c", probe).split() == ["401", "200"]

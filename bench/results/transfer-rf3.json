@@ -1,0 +1,102 @@
+{
+ "what": "transfer",
+ "label": "rf3",
+ "when": "2026-12-22 21:42",
+ "workers": 6,
+ "replication_factor": 3,
+ "erasure_code": "3+2",
+ "rows": [
+  {
+   "class": "replicated",
+   "size": 4096,
+   "upload": {
+    "ms": 27.5,
+    "p95_ms": 40.4,
+    "mb_s": 0.1,
+    "n": 40
+   },
+   "download": {
+    "ms": 5.6,
+    "p95_ms": 6.7,
+    "mb_s": 0.7,
+    "n": 40
+   },
+   "disk_per_byte": 3.02,
+   "download_worker_down": {
+    "ms": 4.2,
+    "p95_ms": 6.4,
+    "mb_s": 0.9,
+    "n": 40
+   }
+  },
+  {
+   "class": "replicated",
+   "size": 1048576,
+   "upload": {
+    "ms": 37.4,
+    "p95_ms": 42.1,
+    "mb_s": 26.7,
+    "n": 25
+   },
+   "download": {
+    "ms": 9.1,
+    "p95_ms": 10.6,
+    "mb_s": 109.8,
+    "n": 25
+   },
+   "disk_per_byte": 3.0,
+   "download_worker_down": {
+    "ms": 7.7,
+    "p95_ms": 10.8,
+    "mb_s": 129.5,
+    "n": 25
+   }
+  },
+  {
+   "class": "replicated",
+   "size": 16777216,
+   "upload": {
+    "ms": 226.7,
+    "p95_ms": 254.6,
+    "mb_s": 70.6,
+    "n": 10
+   },
+   "download": {
+    "ms": 80.1,
+    "p95_ms": 81.7,
+    "mb_s": 199.7,
+    "n": 10
+   },
+   "disk_per_byte": 3.0,
+   "download_worker_down": {
+    "ms": 67.6,
+    "p95_ms": 68.9,
+    "mb_s": 236.6,
+    "n": 10
+   }
+  },
+  {
+   "class": "replicated",
+   "size": 67108864,
+   "upload": {
+    "ms": 865.4,
+    "p95_ms": 888.8,
+    "mb_s": 74.0,
+    "n": 5
+   },
+   "download": {
+    "ms": 329.3,
+    "p95_ms": 335.5,
+    "mb_s": 194.3,
+    "n": 5
+   },
+   "disk_per_byte": 3.0,
+   "download_worker_down": {
+    "ms": 289.4,
+    "p95_ms": 289.8,
+    "mb_s": 221.2,
+    "n": 5
+   }
+  }
+ ]
+}

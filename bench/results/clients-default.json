@@ -1,0 +1,58 @@
+{
+ "what": "clients",
+ "label": "default",
+ "when": "2026-12-22 21:37",
+ "workers": 6,
+ "replication_factor": 2,
+ "erasure_code": "3+2",
+ "rows": [
+  {
+   "class": "replicated",
+   "clients": 1,
+   "upload_mb_s": 62,
+   "download_mb_s": 193
+  },
+  {
+   "class": "replicated",
+   "clients": 4,
+   "upload_mb_s": 79,
+   "download_mb_s": 166
+  },
+  {
+   "class": "replicated",
+   "clients": 16,
+   "upload_mb_s": 67,
+   "download_mb_s": 113
+  },
+  {
+   "class": "replicated",
+   "clients": 64,
+   "upload_mb_s": 60,
+   "download_mb_s": 148
+  },
+  {
+   "class": "erasure",
+   "clients": 1,
+   "upload_mb_s": 48,
+   "download_mb_s": 185
+  },
+  {
+   "class": "erasure",
+   "clients": 4,
+   "upload_mb_s": 58,
+   "download_mb_s": 174
+  },
+  {
+   "class": "erasure",
+   "clients": 16,
+   "upload_mb_s": 51,
+   "download_mb_s": 132
+  },
+  {
+   "class": "erasure",
+   "clients": 64,
+   "upload_mb_s": 50,
+   "download_mb_s": 141
+  }
+ ]
+}

@@ -1,0 +1,196 @@
+{
+ "objects": 6000,
+ "reads": 232781,
+ "seed": 1,
+ "days": 90,
+ "results": {
+  "Fixed classes and the default policy": [
+   {
+    "policy": "always 2 copies",
+    "disk_per_byte": 2.0,
+    "coded_share": 0.0,
+    "reads_coded": 0.0,
+    "changes_per_100_objects": 0.0,
+    "moved_per_uploaded_byte": 0.0,
+    "repair_reads_per_byte": 2.0
+   },
+   {
+    "policy": "always 3 copies",
+    "disk_per_byte": 3.0,
+    "coded_share": 0.0,
+    "reads_coded": 0.0,
+    "changes_per_100_objects": 0.0,
+    "moved_per_uploaded_byte": 0.0,
+    "repair_reads_per_byte": 3.0
+   },
+   {
+    "policy": "always 3+2 coding",
+    "disk_per_byte": 1.7,
+    "coded_share": 1.0,
+    "reads_coded": 1.0,
+    "changes_per_100_objects": 0.0,
+    "moved_per_uploaded_byte": 0.0,
+    "repair_reads_per_byte": 5.05
+   },
+   {
+    "policy": "automatic, from 2 copies",
+    "disk_per_byte": 1.78,
+    "coded_share": 0.73,
+    "reads_coded": 0.038,
+    "changes_per_100_objects": 62.0,
+    "moved_per_uploaded_byte": 1.85,
+    "repair_reads_per_byte": 4.23
+   },
+   {
+    "policy": "automatic, from 3 copies",
+    "disk_per_byte": 2.05,
+    "coded_share": 0.73,
+    "reads_coded": 0.038,
+    "changes_per_100_objects": 62.0,
+    "moved_per_uploaded_byte": 1.9,
+    "repair_reads_per_byte": 4.5
+   }
+  ],
+  "How long to wait before coding (from 3 copies)": [
+   {
+    "policy": "0.5 days",
+    "disk_per_byte": 1.77,
+    "coded_share": 0.94,
+    "reads_coded": 0.118,
+    "changes_per_100_objects": 368.1,
+    "moved_per_uploaded_byte": 13.74,
+    "repair_reads_per_byte": 4.95
+   },
+   {
+    "policy": "1 days",
+    "disk_per_byte": 1.8,
+    "coded_share": 0.92,
+    "reads_coded": 0.111,
+    "changes_per_100_objects": 171.9,
+    "moved_per_uploaded_byte": 6.14,
+    "repair_reads_per_byte": 4.91
+   },
+   {
+    "policy": "3 days",
+    "disk_per_byte": 1.88,
+    "coded_share": 0.86,
+    "reads_coded": 0.074,
+    "changes_per_100_objects": 69.8,
+    "moved_per_uploaded_byte": 2.15,
+    "repair_reads_per_byte": 4.77
+   },
+   {
+    "policy": "7 days",
+    "disk_per_byte": 2.05,
+    "coded_share": 0.73,
+    "reads_coded": 0.038,
+    "changes_per_100_objects": 62.0,
+    "moved_per_uploaded_byte": 1.9,
+    "repair_reads_per_byte": 4.5
+   },
+   {
+    "policy": "14 days",
+    "disk_per_byte": 2.28,
+    "coded_share": 0.55,
+    "reads_coded": 0.017,
+    "changes_per_100_objects": 55.9,
+    "moved_per_uploaded_byte": 1.63,
+    "repair_reads_per_byte": 4.14
+   },
+   {
+    "policy": "30 days",
+    "disk_per_byte": 2.63,
+    "coded_share": 0.29,
+    "reads_coded": 0.005,
+    "changes_per_100_objects": 39.6,
+    "moved_per_uploaded_byte": 1.17,
+    "repair_reads_per_byte": 3.59
+   }
+  ],
+  "How many reads make it hot (from 3 copies)": [
+   {
+    "policy": "1 reads",
+    "disk_per_byte": 2.22,
+    "coded_share": 0.6,
+    "reads_coded": 0.0,
+    "changes_per_100_objects": 201.1,
+    "moved_per_uploaded_byte": 7.43,
+    "repair_reads_per_byte": 4.23
+   },
+   {
+    "policy": "2 reads",
+    "disk_per_byte": 2.07,
+    "coded_share": 0.71,
+    "reads_coded": 0.033,
+    "changes_per_100_objects": 74.7,
+    "moved_per_uploaded_byte": 2.43,
+    "repair_reads_per_byte": 4.47
+   },
+   {
+    "policy": "3 reads",
+    "disk_per_byte": 2.05,
+    "coded_share": 0.73,
+    "reads_coded": 0.038,
+    "changes_per_100_objects": 62.0,
+    "moved_per_uploaded_byte": 1.9,
+    "repair_reads_per_byte": 4.5
+   },
+   {
+    "policy": "5 reads",
+    "disk_per_byte": 2.05,
+    "coded_share": 0.73,
+    "reads_coded": 0.04,
+    "changes_per_100_objects": 61.0,
+    "moved_per_uploaded_byte": 1.85,
+    "repair_reads_per_byte": 4.51
+   },
+   {
+    "policy": "10 reads",
+    "disk_per_byte": 2.04,
+    "coded_share": 0.74,
+    "reads_coded": 0.048,
+    "changes_per_100_objects": 59.3,
+    "moved_per_uploaded_byte": 1.75,
+    "repair_reads_per_byte": 4.52
+   }
+  ],
+  "Smallest object to code (from 3 copies)": [
+   {
+    "policy": "0 KB",
+    "disk_per_byte": 2.05,
+    "coded_share": 0.73,
+    "reads_coded": 0.048,
+    "changes_per_100_objects": 78.8,
+    "moved_per_uploaded_byte": 1.92,
+    "repair_reads_per_byte": 4.5
+   },
+   {
+    "policy": "1024 KB",
+    "disk_per_byte": 2.05,
+    "coded_share": 0.73,
+    "reads_coded": 0.038,
+    "changes_per_100_objects": 62.0,
+    "moved_per_uploaded_byte": 1.9,
+    "repair_reads_per_byte": 4.5
+   },
+   {
+    "policy": "3072 KB",
+    "disk_per_byte": 2.07,
+    "coded_share": 0.71,
+    "reads_coded": 0.027,
+    "changes_per_100_objects": 44.5,
+    "moved_per_uploaded_byte": 1.86,
+    "repair_reads_per_byte": 4.47
+   },
+   {
+    "policy": "16384 KB",
+    "disk_per_byte": 2.19,
+    "coded_share": 0.61,
+    "reads_coded": 0.011,
+    "changes_per_100_objects": 17.4,
+    "moved_per_uploaded_byte": 1.59,
+    "repair_reads_per_byte": 4.24
+   }
+  ]
+ }
+}

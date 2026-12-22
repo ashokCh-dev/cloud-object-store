@@ -53,8 +53,9 @@ docker compose -f deploy/worker.yml --env-file deploy/worker.env up -d --build
 ## 4. Check it
 
 ```bash
+pip install -r client/requirements.txt
 export OSC_CA=certs/ca.crt CONTROLLER_URL=https://192.168.1.10:8800
-python client/osc.py login admin
+python client/osc.py login -u admin
 python client/osc.py status
 ```
 

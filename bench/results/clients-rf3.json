@@ -1,0 +1,34 @@
+{
+ "what": "clients",
+ "label": "rf3",
+ "when": "2026-12-22 21:40",
+ "workers": 6,
+ "replication_factor": 3,
+ "erasure_code": "3+2",
+ "rows": [
+  {
+   "class": "replicated",
+   "clients": 1,
+   "upload_mb_s": 49,
+   "download_mb_s": 192
+  },
+  {
+   "class": "replicated",
+   "clients": 4,
+   "upload_mb_s": 61,
+   "download_mb_s": 170
+  },
+  {
+   "class": "replicated",
+   "clients": 16,
+   "upload_mb_s": 47,
+   "download_mb_s": 131
+  },
+  {
+   "class": "replicated",
+   "clients": 64,
+   "upload_mb_s": 50,
+   "download_mb_s": 154
+  }
+ ]
+}

@@ -390,18 +390,14 @@
     "defaults": {
      "unit": "short",
      "color": {
-      "mode": "thresholds"
+      "mode": "palette-classic-by-name"
      },
      "thresholds": {
       "mode": "absolute",
       "steps": [
        {
-        "color": "#eb6263",
+        "color": "#338ced",
         "value": null
-       },
-       {
-        "color": "#0aac23",
-        "value": 1
        }
       ]
      },

@@ -104,7 +104,7 @@ def transfer(classes: list[str]) -> list[dict]:
     compose("stop", "worker2")
     try:
         wait(lambda s: s["workers_alive"] == s["workers_total"] - 1)
-        for row, ids in kept:  # quickly, before repair hides the damage
+        for row, ids in kept:  # run with a long REPAIR_DELAY, or repair competes with this
             row["download_worker_down"] = summary([timed(download, i, row["size"])[0] for i in ids], row["size"])
             print(row["class"], row["size"], row["download_worker_down"], flush=True)
     finally:

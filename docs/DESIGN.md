@@ -1,193 +1,186 @@
-# Design: Mini Distributed Cloud Object Store
+# Design
 
-This document explains how the system meets the requirements in `docs/SPEC.md` and why it is built this way. For build and usage instructions, see `README.md`.
+How the object store works and why it was built this way. `README.md` shows how to use it, `CLUSTER.md` how to run it on several machines, and `BENCHMARKS.md` how it performs.
 
 ## Overview
 
-| Component | Count | Role | State |
-|---|---|---|---|
-| Controller | 1 | Public REST API, metadata, placement, failure detection, repair | SQLite at `/data/meta.db` (named volume) |
-| Worker | 4 | Stores chunk files, verifies them on read, sends heartbeats | Chunk files at `/data/chunks` (one named volume each) |
-| Client | 1 or more | `osc` command-line tool; talks only to the controller | none |
+```
+  osc, browser, aws / boto3 / rclone
+              │  native API /api/v1, S3 API
+      ┌───────▼────────┐
+      │   controller   │  SQLite: objects, chunks, who holds what
+      │                │  encryption, placement, repair, scrub, tiering
+      └─┬────┬────┬────┘
+        │    │    │   ▲   chunks over HTTP(S)          heartbeats
+   ┌────▼┐ ┌─▼───┐ ┌──┴──┐
+   │ w1  │ │ w2  │ │ w3 …│  each: chunk files with checksums on its own disk
+   └─────┘ └─────┘ └─────┘
+```
 
-Stack:
-- Python 3.12, FastAPI and uvicorn, httpx, SQLite (stdlib `sqlite3`), Typer, pytest
-- Docker Compose for deployment; no Kubernetes, as the spec requires
+- The **controller** is the only part that knows what an object is. It splits data into 1 MB chunks, encrypts them, decides where they go, and remembers it in SQLite.
+- **Workers** store chunks by name. They check, list and delete them, and know nothing about objects, users or keys.
+- **Clients** talk only to the controller.
 
-There is no message queue. All background work runs in one asyncio loop inside the controller, and the database is the queue: each pass recomputes what needs doing from the current state. This keeps the moving parts to the six containers the spec asks for, and there is no separate queue that could lose or duplicate jobs.
+Data passes through the controller. That limits the total speed to what one process can handle, but it keeps keys and access checks in one place, and it lets plain S3 tools work, which could not follow a redirect to several workers.
 
-## Configuration
+## Data model
 
-Every tunable is an environment variable read by the service's `config.py` and set in `docker-compose.yml`.
-
-| Variable | Value | Used by | Meaning |
-|---|---|---|---|
-| `CHUNK_SIZE` | 1048576 | controller | 1 MB, fixed by the spec |
-| `REPLICATION_FACTOR` | 2 | controller | fixed by the spec |
-| `HEARTBEAT_INTERVAL` | 3 s | worker | time between heartbeats |
-| `WORKER_TIMEOUT` | 10 s | controller | no heartbeat for this long means the worker is dead |
-| `REPAIR_DELAY` | 15 s | controller | grace period before a dead worker's chunks are re-replicated |
-| `MAINTENANCE_TICK` | 2 s | controller | time between maintenance passes |
-| `SCRUB_INTERVAL` | 60 s | controller | time between full integrity scrubs |
-| `WORKER_ID`, `WORKER_URL`, `CONTROLLER_URL`, `DATA_DIR` | per container | worker, client | identity and addresses |
-
-The controller runs as a single uvicorn process, because the maintenance loop and its lock live in that process.
-
-## Database
-
-The controller's metadata is stored in SQLite, in WAL mode with foreign keys enabled. All access goes through one connection guarded by a lock.
-
-| Table | Contents |
-|---|---|
-| `objects` | id (uuid4), name, size, content_type, checksum (sha256 of the whole object), num_chunks, status (`pending`/`complete`/`deleting`), created_at, modified_at, owner (the uploading user) |
-| `custom_metadata` | (object_id, key) → value; deleted along with the object |
-| `chunks` | id = `<object_id>-<index:05d>`, object_id, idx, size, checksum (sha256); deleted along with the object |
-| `replicas` | (chunk_id, worker_id) → state (`ok`/`corrupt`); deleted along with the chunk |
-| `workers` | id, url, status (`alive`/`dead`), last_heartbeat, last reported chunk count and free disk |
-| `users` | username, bcrypt password hash, role (`admin`/`user`); written from `AUTH_USERS` at startup |
-| `events` | timestamped log of what the system detected and did (shown by `osc events`) |
-
-**The checksum in `chunks` is the authority for integrity.** A copy is good only if its bytes hash to that value. The checksum file stored by the worker exists only so the worker can check itself.
-
-**Available copy:** a replica with state `ok` on a worker whose status is `alive`. Every replication count in the system uses this definition. Replica rows are kept when a worker dies, so its copies count again once it returns and passes reconciliation.
-
-**Object status:**
-- `pending` objects are uploads in progress; clients get 404 for them.
-- `deleting` objects return 409 for every operation.
-- Only `complete` objects are listed or repaired.
-
-## Upload, download and placement
-
-### Upload
-`POST /api/v1/objects` runs these steps:
-1. Validate the request: `file` is required, and `metadata` must be a flat JSON object.
-2. Return 503 if fewer than 2 workers are alive.
-3. Insert the object as `pending`.
-4. Read the file 1 MB at a time. For each chunk:
-   - compute its sha256 and add it to the whole-object hash
-   - choose 2 workers
-   - write both copies in parallel; each worker checks the bytes against the `X-Chunk-Checksum` header before storing them
-5. If a write fails, try another alive worker. If 2 copies cannot be stored, delete everything already written and return 503.
-6. Mark the object `complete` and return 201 with its full metadata.
-
-Only one chunk is held in memory at a time.
-
-### Placement
-Workers are chosen one copy at a time. Each pick takes the alive worker holding the fewest chunks. Ties are broken by distance from a preferred position in the sorted worker list: the first copy prefers position `index`, and the second is offset by a stride that changes with the chunk index.
-
-The result is balanced, and consecutive chunks use different **pairs** of workers. The 6 chunks of a 5.5 MB file use all 6 possible pairs, so losing any two workers never takes out a long run of chunks, and re-replication after a failure draws on every surviving worker. A simpler single rotation was tried first, but it always paired worker1 with worker2 and worker3 with worker4.
-
-### Download
-`GET /api/v1/objects/{id}` runs these steps:
-1. Before sending anything, check that every chunk has at least one available copy. If one doesn't, return 503 with a JSON error.
-2. Stream the chunks in order with `Content-Type`, `Content-Length`, `Content-Disposition` and `ETag` (the object's sha256) headers.
-3. For each chunk, try its available copies in **read order**: sorted by worker id, rotated by the chunk index. This is deterministic, which makes the corruption demo repeatable, and it spreads reads across the two holders. What happens next depends on the copy:
-
-| Copy result | Action |
-|---|---|
-| Bytes match the checksum | sent to the client |
-| Worker reports corrupt (409), or bytes don't match | replica marked `corrupt`, event logged, next copy tried |
-| Worker says the chunk is missing (404) | replica row removed, event logged, next copy tried |
-| Worker unreachable | next copy tried |
-
-4. If every copy of a chunk fails after streaming has started, the connection is closed early. The client receives fewer bytes than `Content-Length` and knows the download failed. **Corrupt bytes are never sent.**
-
-## Worker
-
-- **Storage:** each chunk is stored as `/data/chunks/<chunk_id>` with its sha256 in `<chunk_id>.sha256`. Both are written atomically (temp file, fsync, rename), checksum file first, so a data file never exists without its checksum.
-- **Chunk ids:** must match `<uuid>-<5 digits>`; anything else is rejected with 400, which also blocks path traversal.
-- **Endpoints (SPEC §6):**
-  - `PUT /internal/chunks/{id}`: checks the body against `X-Chunk-Checksum`
-  - `GET /internal/chunks/{id}`: re-hashes the file and returns 409 `corrupt` on a mismatch
-  - `DELETE /internal/chunks/{id}`
-  - `GET /internal/workers/{id}/chunks`: with `?verify=true`, re-hashes every chunk and reports the actual sha256
-- **Startup:** registration runs as a background task, so the HTTP server is already accepting requests when the controller learns about the worker. The worker registers (retrying with backoff), then sends a heartbeat every 3 s. A 404 reply to a heartbeat means the controller does not consider it alive (for example after a controller restart, or after being marked dead), and the worker registers again.
-
-The controller never calls a worker back inside the registration request. Reconciliation is queued for the next maintenance pass instead, which avoids a deadlock at startup.
-
-## Maintenance loop
-
-One asyncio task runs a pass every 2 s, or immediately when woken: a download wakes it after finding a bad copy, and so does a registration. Passes, reconciliation and manual scrubs share one lock, so they never interleave. Each pass:
-
-1. **Liveness.** Mark dead any worker whose last heartbeat is more than 10 s old, and log how many copies became unavailable. For the first 10 s after the controller starts, this step is skipped so workers can send heartbeats first; otherwise a restarted controller would mark everyone dead.
-2. **Reconcile** workers that just registered (see Reconciliation).
-3. **Corrupt copies.** Delete each corrupt copy from its worker, but only if the chunk still has another available copy. If it doesn't, the corrupt copy is kept and a `data_lost` event is logged.
-4. **Re-replication.** For each chunk with fewer than 2 available copies, read a verified copy and write it to an alive worker that doesn't hold it, chosen by the placement rule.
-   - **Repair delay:** chunks that lost a copy to a worker dead for less than 15 s wait. A short restart therefore causes no data movement, and the "replication factor not maintained" state stays visible long enough to observe, as SPEC §7 asks. Corrupt or missing copies are repaired immediately.
-   - If no worker can take the copy, the status reports the replication factor as not maintained.
-5. **Trim.** For each chunk with more than 2 available copies (after a dead worker returns with its data), delete the extra copy from the worker holding the most chunks.
-6. **Scrub.** Every 60 s, reconcile every alive worker. `POST /api/v1/admin/scrub` (or `osc scrub`) runs this immediately and then a repair pass.
-7. **Cleanup.** Any `pending` or `deleting` object that this controller process is not currently handling is left over from a crash; purge its copies and rows.
-
-Conditions that last, such as unavailable chunks, no target worker, or a repair still waiting, are logged once when they appear or change, not on every pass.
-
-## Reconciliation
-
-Reconciliation is one function, used after registration, by the periodic scrub and by the manual scrub. It asks the worker to re-hash every chunk it holds (`?verify=true`) and compares the result with the database:
-
-| On the worker | In the database | Action |
+| Table | One row per | Worth knowing |
 |---|---|---|
-| present, hash matches `chunks.checksum` | replica row exists | count as verified; set state `ok` |
-| present, hash matches | chunk exists, no replica row | add replica row `ok` (trim removes it if it is extra) |
-| present, hash differs, or its checksum file is damaged | chunk exists | mark replica `corrupt`, log an event |
-| present | object or chunk does not exist | orphan from a delete while the worker was down: delete it |
-| present | object is `pending` or `deleting` | skip; an upload or delete is in progress |
-| absent | replica row exists | delete the row, log an event (re-replication restores the copy) |
+| `objects` | object | status `pending`, `uploading`, `complete` or `deleting`; owner; S3 bucket and key; wrapped data key; storage class; `heat` |
+| `parts` | part of a resumable upload | size, sha256, md5 |
+| `chunks` | 1 MB chunk or parity chunk | position, **sha256 of the stored bytes**, stripe and shard if erasure coded |
+| `replicas` | copy on a worker | state `ok` or `corrupt`, and when it was added |
+| `workers` | worker | address, rack, alive or dead, disk size |
+| `tombstones` | deleted object | leftover copies on returning workers may be destroyed |
+| `users`, `s3_keys`, `buckets`, `events` | | |
 
-Because it uses the actual hashes rather than the worker's stored checksums, reconciliation also catches corruption that happened while a worker was offline.
+The checksum in `chunks` is the authority on whether bytes are right. A worker's own checksum file only lets it notice damage by itself.
 
-## Failure scenarios
+A copy counts as **available** when its state is `ok` and its worker is alive. The rows of a dead worker are kept, so if it comes back, its chunks are used again without copying.
 
-| Scenario | Behaviour |
+SQLite runs in WAL mode with full synchronisation, so an upload that was confirmed survives a power cut. Long scans use their own connection and do not hold up requests.
+
+## Writing
+
+1. Take one of `MAX_TRANSFERS` places. If none is free within 10 s, answer `503 slow_down` with `Retry-After`.
+2. Create the object as `pending` and give it a random data key.
+3. Read 1 MB at a time. Encrypt each chunk, hash the result, and write it to the chosen workers in parallel, up to 4 chunks at once. A worker checks the hash, writes a temporary file, syncs it and renames it.
+4. If a worker fails, use another one, and avoid the failed one for the rest of the upload.
+5. When every chunk has its copies, record all of it in one transaction and answer `201`.
+
+If anything goes wrong, the copies already written are deleted and nothing is recorded. After a crash in the middle, the controller finds the `pending` row when it starts again and cleans up.
+
+**Resumable uploads** send parts in any order and may repeat them. The object appears only when `complete` puts the parts together, in one transaction. Unfinished uploads are removed after 24 hours.
+
+## Reading
+
+Before the first byte is sent, every chunk of the requested range must have an available copy; otherwise the answer is `503`. Then the chunks are fetched, a few ahead of what the client has received. Each one is checked against its sha256 and decrypted, and a wrong or missing copy is replaced by the next one. The bad copy is recorded and the repair task is woken.
+
+If every copy of a chunk fails in the middle of a download, the connection is closed early. The client sees fewer bytes than announced. **Wrong bytes are never sent.**
+
+Range requests read only the chunks they need, and `If-Range` stops a continued download from mixing two versions.
+
+## Two ways to be redundant
+
+| | Replicated | Erasure coded (3+2) |
+|---|---|---|
+| Stored | 2 full copies of each chunk | 3 data chunks and 2 parity chunks, one copy each |
+| Survives losing | 1 worker | any 2 workers |
+| Disk per byte | 2.0 | 1.67, more for small objects |
+| Repairing one lost chunk reads | 1 chunk | 3 chunks |
+| Reading | from any copy | directly; decoded only if a data chunk is missing |
+
+**Encoding** is Reed-Solomon over GF(256) with a Cauchy matrix (`erasure.py`). Data chunks are stored unchanged, so a normal read costs the same as for a replicated object. It is written in plain Python without extra packages: multiplying a block by a constant is one `bytes.translate`, and adding blocks is an XOR of big integers. Both run in C, at about 300 MB/s per core.
+
+Every rebuilt chunk is checked against its recorded sha256, so a mistake in decoding cannot go unnoticed.
+
+A write is accepted with `k+1` of the `k+m` blocks: one more can still be lost, and repair adds the rest.
+
+**Storage classes.** `replicated` and `erasure` are the user's choice and never change by themselves. `auto`, the default, starts replicated and then follows use:
+- not read for `COLD_AFTER_HOURS` (a week): becomes erasure coded
+- read `HOT_READS` times (3) within about a day: becomes replicated again. Each read adds 1 to the object's heat, which halves every day
+- objects under 1 MB stay replicated: they would need three blocks for one block of data
+
+Changing the class never rewrites the data chunks. Going cold writes parity and drops the second copies; going hot drops parity and copies the chunks. The object can be read all the time. `BENCHMARKS.md` measures what this saves and costs.
+
+## Placement
+
+For each copy, take the rack that has the fewest copies of this chunk, then the worker with the lowest load, which is its number of chunks divided by its disk size. A disk twice as big gets twice as much. Ties are broken by a position that changes with the chunk number. This mixes the pairs of workers, so after a failure all remaining workers share the copying.
+
+The blocks of a stripe are placed as if they were copies of each other: losing one worker must not cost two blocks.
+
+## Failures
+
+Four tasks run in the background, independently, so that slow work never delays noticing a failure:
+
+| Task | Runs | Does |
+|---|---|---|
+| liveness | every 2 s | marks workers dead after 10 s without a heartbeat |
+| repair | every 2 s, or at once when woken | checks returning workers, removes corrupt copies, restores missing ones, removes extra ones, cleans up after crashes |
+| scrub | every 60 s in the demo, daily in a cluster | re-reads and re-hashes every chunk on every worker |
+| tiering | every 60 s | changes the storage class of cold and hot objects |
+
+**There is no queue of repair jobs.** Every pass asks the database which chunks have too few or too many copies. A list of jobs could go wrong or get lost; the difference between what is and what should be cannot. For the same reason there is no message broker: the only work that could go into one is already described by the database.
+
+**Repair waits.** Chunks of a worker that just died are left alone for `REPAIR_DELAY` (15 s in the demo, 5 minutes in a cluster), because most machines that disappear are only rebooting. Damaged copies are repaired at once.
+
+**Heartbeats use the monotonic clock,** because the wall clock can jump when a computer wakes up or synchronises its time, and every worker would look dead.
+
+### Rules for destroying data
+
+Most of the care in this system went into deletion. A copy is only destroyed when that is certainly right:
+
+- A **corrupt copy** is deleted only after another copy of the chunk was read and found good. If there is none, it is kept and a `data_lost` event is logged.
+- **Extra copies** are not removed while one of their holders has not been checked since it returned.
+- A chunk whose object was **deleted** (there is a tombstone) is destroyed.
+- A chunk **nobody knows** is moved to quarantine on the worker and kept for 7 days. It is more likely that the controller lost its memory than that the chunk is rubbish. If the chunk turns out to be needed, it is brought back.
+- A worker remembers which cluster it belongs to and refuses to join another. A controller that starts with an empty database therefore cannot make the workers throw everything away.
+- Copies recorded after a worker made its list are not judged by that list, so a scrub cannot forget an upload that finished meanwhile.
+
+### What happens when
+
+| Event | Result |
 |---|---|
-| A worker stops (`docker stop worker2`) | Marked dead after about 10 s; replication factor not maintained; downloads use the other copies. After 15 s more, chunks are re-replicated and the replication factor is maintained with 3 workers. |
-| The worker restarts (`docker start worker2`) | It registers, its chunks are verified, and copies now beyond 2 are trimmed. If it returns within the repair delay, nothing is copied at all. |
-| Two workers holding the same chunk stop | That chunk has no available copy: downloads of its object return 503 until a holder returns. |
-| Fewer than 2 workers alive | Uploads return 503. |
-| Corruption of the copy read first | Detected on download; the other copy is served; the bad copy is deleted and re-created within seconds. |
-| Corruption of a copy downloads don't read | Found by the periodic or manual scrub and repaired the same way. |
-| Both copies of a chunk corrupt | The download aborts without sending bad bytes; later downloads return 503; the corrupt copies are kept and a `data_lost` event is logged. |
-| Controller restart | Metadata persists on its volume. Workers keep sending heartbeats, and every known worker is reconciled once on startup. Unfinished uploads and deletes are cleaned up. |
-| Full `docker compose down` / `up` | All objects persist on named volumes. |
+| One worker stops | Dead after 10 s, reads continue from other copies, repaired after 15 s more |
+| It returns soon | Its chunks are checked and nothing is copied |
+| It returns late | Its chunks are checked, extra copies are removed |
+| Its disk was replaced | It registers empty, and the missing copies are restored from the others |
+| Two workers stop at once | Chunks with both copies there give `503` until one returns. Erasure-coded objects stay readable |
+| A copy is damaged | Found by the next read or scrub, replaced within seconds |
+| Every copy is damaged | Reads end early or give `503`; what is left is kept |
+| The controller stops | Nothing can be read or written until it is back. No data is lost |
+| The controller loses its disk | Workers refuse to join the new one. Restore the backup and they return |
 
-## Web console
+## Security
 
-The controller serves a single static page at `GET /` (`controller/app/static/index.html`). It is plain HTML, CSS and JavaScript, with no build step and no extra dependencies. It adds no new server logic: it polls the status, objects, metadata and events endpoints every 2 s, and uploads, edits metadata and deletes through the same public API as `osc`. Its chunk map shows each chunk's copies per worker in read order, marked intact, corrupt or offline, so failure and corruption handling can be watched as it happens. Its successful read-only polling requests are left out of the controller's access log.
+- **Encryption at rest.** Each object has its own AES-256-GCM key, stored encrypted with the master key. The chunk's name is authenticated too, so chunks cannot be swapped. Workers never see plain data. **Losing the master key loses every object**, so `scripts/backup.sh` saves it with the database.
+- **In transit.** With certificates set, everything uses TLS, and the controller and workers trust only your own certificate authority.
+- **Users.** The controller issues OAuth2 tokens (HS256 JWT, 60 minutes). Roles are read from the database on every request, so removing a user works at once.
+- **Ownership.** Someone else's object gives `404`, not `403`, so nobody can find out what exists.
+- **Internal calls** need a shared token. Otherwise anyone who can reach a worker could go around the access checks.
+- **S3 requests** are checked with AWS Signature Version 4, including the hash of the body and of every part of a chunked upload.
 
-Stopping workers and corrupting data are deliberately not buttons: the spec asks for `docker stop worker2`, and `scripts/corrupt_chunk.sh` damages files directly on the worker. The console only shows how the system reacts.
+## S3 API
 
-## Authentication and access control
+Requests with an AWS signature are answered by `s3.py`, on the same port. Supported: buckets, put, get (with ranges), head, copy, delete, bulk delete, listing (v1 and v2, prefixes, delimiters, pages), multipart uploads, presigned URLs, user metadata and storage classes. Use path-style addressing.
 
-Authentication is on by default (`AUTH_ENABLED=true`); turning it off restores the open API exactly as the spec lists it.
+Not supported: versioning, bucket policies and ACLs, lifecycle rules, tagging, and Signature Version 2.
 
-**Tokens.** The controller is its own OAuth2 authorization server, so no external identity provider is needed and the project still runs offline. `POST /api/v1/auth/token` takes a form-encoded request with one of two standard grants:
-- `password` (username and password): used by people, the web console and `osc login`
-- `client_credentials` (client id and secret, as form fields or HTTP Basic): used by programs, and by `osc` when `OSC_USERNAME`/`OSC_PASSWORD` are set
+## Behaviour under load
 
-It returns a JWT signed with HMAC-SHA256. Claims: `sub` (user), `role` (`admin` or `user`), `iss`, `iat`, `exp` (60 minutes) and a random `jti`. Every `/api/v1` request must send it as `Authorization: Bearer <token>`. The signature, issuer and expiry are checked on every request, and the user's role is read again from the database, so a token cannot outlive a deleted account or a changed role. Errors use the OAuth2 codes (`invalid_grant`, `invalid_client`, `unsupported_grant_type`); a missing or bad token gets `401` with `WWW-Authenticate: Bearer`.
+- `MAX_TRANSFERS` (64) limits transfers in progress. Without a limit, each new client takes about 8 MB, until the controller runs out of memory and everybody fails. With it, extra clients wait and then get a clear `503`.
+- Calls to workers are limited to 64 in all and 16 per worker. They wait in line before the HTTP client, because its connection pool searches the whole line on every event. With 64 uploads of 3 copies, that alone kept the controller so busy that healthy connections timed out.
+- Repair works in batches of 256 and lets requests through in between. `bench/scale.py` runs it on made-up databases of up to a million chunks.
 
-**Accounts.** `AUTH_USERS` (`name:password:role,...`) is written to a `users` table at startup, with passwords stored as bcrypt hashes. A failed login for an unknown user still runs one bcrypt comparison, so response time does not reveal which user names exist. The signing key comes from `JWT_SECRET`; if that is empty, a random key is generated once and kept on the controller's volume, so tokens survive a restart.
+## Limits
 
-**Ownership.** Each object records the user who uploaded it. Users can list, download, edit and delete only their own objects. Someone else's object returns `404`, the same as an object that does not exist, so users cannot discover what others have stored. Admins see every object. The cluster status, events and scrub endpoints are admin-only (`403` for users), because events name every user's objects.
+- **One controller.** It is the single point of failure and the limit on speed. `REPLICATED_CONTROLLER.md` is a design for removing the first; it is not built.
+- **Everything has been tested on one computer.** Separate machines were only simulated.
+- **Rack labels are trusted.** The system cannot know that two machines share a power strip.
+- **No rebalancing.** A new worker fills up with new data; old data does not move to it.
+- **Small objects** take a file with its checksum file per copy, however small they are.
+- **No limit on login attempts, and no storage quotas per user.**
 
-**Internal API.** User tokens protect only the public API, so the controller and the workers share a second secret, `INTERNAL_TOKEN`, sent as `X-Internal-Token`:
-- The controller rejects worker registrations and heartbeats without it, so no one can add a fake worker.
-- Every worker rejects `/internal` requests without it. Otherwise any container on the Docker network (a client container, for example) could read or delete chunks directly and bypass ownership.
+## Where to find things
 
-**Clients.** `osc` keeps its token in a file inside its own container (`/tmp`), so each client container can be signed in as a different user. The web console keeps its token in the tab's `sessionStorage`, so each tab is its own session. It downloads through `fetch`, because a plain link cannot send the `Authorization` header.
+| File | Role |
+|---|---|
+| `controller/app/storage.py` | Write, read, delete; replication and stripes |
+| `controller/app/maintenance.py` | Liveness, repair, scrub, tiering |
+| `controller/app/placement.py`, `erasure.py`, `crypto.py`, `chunking.py` | Pure functions, tested on their own |
+| `controller/app/db.py` | Every SQL statement |
+| `controller/app/workers.py` | HTTP calls to workers |
+| `controller/app/api_public.py`, `api_uploads.py`, `api_cluster.py`, `auth.py` | Native API |
+| `controller/app/s3.py`, `s3_auth.py` | S3 API |
+| `controller/app/api_internal.py` | Registration and heartbeats |
+| `controller/app/static/index.html` | Web console, one file without a build step |
+| `worker/app/` | `store.py` files on disk, `main.py` HTTP API, `heartbeat.py` registration |
+| `client/osc.py` | Command-line client |
 
-**Not covered.** Traffic is plain HTTP, so tokens and passwords are readable on the network. Outside a single machine, a TLS reverse proxy would go in front of port 8000. There is no rate limiting of login attempts, and no way to revoke a single token before it expires other than deleting the account.
+## Tests
 
-## Verification
-
-- `tests/test_chunking.py`, `tests/test_placement.py` and `tests/test_security.py`: unit tests for exact 1 MB chunking (including 0-byte files and short reads), distinct and balanced placement, pair variety, read order, password hashing and JWT creation, expiry and tamper detection.
-- `tests/test_e2e.py`: tests against the running stack. They cover:
-  - round trips from 0 bytes to 5.5 MB
-  - chunk files on disk
-  - metadata and error codes
-  - delete
-  - worker failure and recovery
-  - corruption of the first-read copy and of an unread copy
-  - both copies corrupt
-  - authentication: missing, forged and tampered tokens, both OAuth2 grants, ownership between users, admin-only endpoints and the internal shared secret
-- `scripts/demo.sh`: every demonstration in SPEC §10, plus persistence and a security section with two client containers signed in as different users, with each step checked automatically.
+- **Unit tests** run the real storage and maintenance code against workers in memory: crashes, corruption, races, clock jumps, every pair of lost workers.
+- **End-to-end tests** run against Docker: failures with `docker stop`, damaged files, the S3 API through `boto3`, resumed uploads.
+- `scripts/cluster_sim.sh` uses the multi-machine files with TLS, cuts a network, kills a machine, and destroys and restores the controller.
+- `scripts/demo.sh` shows everything step by step and checks each step.

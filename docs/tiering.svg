@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 300" role="img" aria-label="Effect of the waiting time before an unread object is erasure coded: disk use, reads from coded data, and data moved">
+<style>
+ text { font: 12px system-ui, sans-serif; fill: #52514e } .title { font-size: 13px; font-weight: 600; fill: #0b0b0b } .head { font-size: 15px; font-weight: 600; fill: #0b0b0b }
+ .value { fill: #0b0b0b } .bg { fill: #fcfcfb } .bar { fill: #9ec5f4 } .chosen { fill: #257de0 } .axis { stroke: #c3c2b7 } .ref { stroke: #898781; stroke-dasharray: 3 3 }
+ @media (prefers-color-scheme: dark) { text { fill: #c3c2b7 } .title, .head, .value { fill: #fff } .bg { fill: #1a1a19 } .bar { fill: #1c5cab } .chosen { fill: #6da7ec } .axis { stroke: #52514e } }
+</style>
+<rect class="bg" width="960" height="300"/>
+<text class="head" x="16" y="26">How long should an object go unread before it is erasure coded?</text>
+<text x="16" y="46">Simulated, 90 days, starting from 3 copies. The default, 7 days, is the darker bar.</text>
+<text class="title" x="16" y="76">Disk used per byte stored</text>
+<path class="bar" d="M22.0,244 V167.2 q0,-4.0 4.0,-4.0 H54.7 q4.0,0 4.0,4.0 V244 Z"/>
+<text class="value" x="40.3" y="158.2" text-anchor="middle">1.77</text>
+<text x="40.3" y="261" text-anchor="middle">0.5</text>
+<path class="bar" d="M70.7,244 V165.9 q0,-4.0 4.0,-4.0 H103.3 q4.0,0 4.0,4.0 V244 Z"/>
+<text class="value" x="89.0" y="156.9" text-anchor="middle">1.80</text>
+<text x="89.0" y="261" text-anchor="middle">1</text>
+<path class="bar" d="M119.3,244 V162.2 q0,-4.0 4.0,-4.0 H152.0 q4.0,0 4.0,4.0 V244 Z"/>
+<text class="value" x="137.7" y="153.2" text-anchor="middle">1.88</text>
+<text x="137.7" y="261" text-anchor="middle">3</text>
+<path class="chosen" d="M168.0,244 V154.5 q0,-4.0 4.0,-4.0 H200.7 q4.0,0 4.0,4.0 V244 Z"/>
+<text class="value" x="186.3" y="145.5" text-anchor="middle">2.05</text>
+<text x="186.3" y="261" text-anchor="middle">7</text>
+<path class="bar" d="M216.7,244 V144.0 q0,-4.0 4.0,-4.0 H249.3 q4.0,0 4.0,4.0 V244 Z"/>
+<text class="value" x="235.0" y="135.0" text-anchor="middle">2.28</text>
+<text x="235.0" y="261" text-anchor="middle">14</text>
+<path class="bar" d="M265.3,244 V128.0 q0,-4.0 4.0,-4.0 H298.0 q4.0,0 4.0,4.0 V244 Z"/>
+<text class="value" x="283.7" y="119.0" text-anchor="middle">2.63</text>
+<text x="283.7" y="261" text-anchor="middle">30</text>
+<line class="ref" x1="16" x2="308" y1="107.1" y2="107.1"/>
+<text x="18" y="103.1">always 3 copies</text>
+<line class="axis" x1="16" x2="308" y1="244" y2="244"/>
+<text x="162.0" y="280" text-anchor="middle">days without a read</text>
+<text class="title" x="338" y="76">Reads served from coded data</text>
+<path class="bar" d="M344.0,244 V140.3 q0,-4.0 4.0,-4.0 H376.7 q4.0,0 4.0,4.0 V244 Z"/>
+<text class="value" x="362.3" y="131.3" text-anchor="middle">11.8%</text>
+<text x="362.3" y="261" text-anchor="middle">0.5</text>
+<path class="bar" d="M392.7,244 V146.7 q0,-4.0 4.0,-4.0 H425.3 q4.0,0 4.0,4.0 V244 Z"/>
+<text class="value" x="411.0" y="137.7" text-anchor="middle">11.1%</text>
+<text x="411.0" y="261" text-anchor="middle">1</text>
+<path class="bar" d="M441.3,244 V180.5 q0,-4.0 4.0,-4.0 H474.0 q4.0,0 4.0,4.0 V244 Z"/>
+<text class="value" x="459.7" y="171.5" text-anchor="middle">7.4%</text>
+<text x="459.7" y="261" text-anchor="middle">3</text>
+<path class="chosen" d="M490.0,244 V213.3 q0,-4.0 4.0,-4.0 H522.7 q4.0,0 4.0,4.0 V244 Z"/>
+<text class="value" x="508.3" y="204.3" text-anchor="middle">3.8%</text>
+<text x="508.3" y="261" text-anchor="middle">7</text>
+<path class="bar" d="M538.7,244 V232.5 q0,-4.0 4.0,-4.0 H571.3 q4.0,0 4.0,4.0 V244 Z"/>
+<text class="value" x="557.0" y="223.5" text-anchor="middle">1.7%</text>
+<text x="557.0" y="261" text-anchor="middle">14</text>
+<path class="bar" d="M587.3,244 V241.7 q0,-2.3 2.3,-2.3 H621.7 q2.3,0 2.3,2.3 V244 Z"/>
+<text class="value" x="605.7" y="234.4" text-anchor="middle">0.5%</text>
+<text x="605.7" y="261" text-anchor="middle">30</text>
+<line class="axis" x1="338" x2="630" y1="244" y2="244"/>
+<text x="484.0" y="280" text-anchor="middle">days without a read</text>
+<text class="title" x="660" y="76">Data moved per byte uploaded</text>
+<path class="bar" d="M666.0,244 V122.6 q0,-4.0 4.0,-4.0 H698.7 q4.0,0 4.0,4.0 V244 Z"/>
+<text class="value" x="684.3" y="113.6" text-anchor="middle">13.7</text>
+<text x="684.3" y="261" text-anchor="middle">0.5</text>
+<path class="bar" d="M714.7,244 V192.0 q0,-4.0 4.0,-4.0 H747.3 q4.0,0 4.0,4.0 V244 Z"/>
+<text class="value" x="733.0" y="183.0" text-anchor="middle">6.1</text>
+<text x="733.0" y="261" text-anchor="middle">1</text>
+<path class="bar" d="M763.3,244 V228.4 q0,-4.0 4.0,-4.0 H796.0 q4.0,0 4.0,4.0 V244 Z"/>
+<text class="value" x="781.7" y="219.4" text-anchor="middle">2.1</text>
+<text x="781.7" y="261" text-anchor="middle">3</text>
+<path class="chosen" d="M812.0,244 V230.7 q0,-4.0 4.0,-4.0 H844.7 q4.0,0 4.0,4.0 V244 Z"/>
+<text class="value" x="830.3" y="221.7" text-anchor="middle">1.9</text>
+<text x="830.3" y="261" text-anchor="middle">7</text>
+<path class="bar" d="M860.7,244 V233.1 q0,-4.0 4.0,-4.0 H893.3 q4.0,0 4.0,4.0 V244 Z"/>
+<text class="value" x="879.0" y="224.1" text-anchor="middle">1.6</text>
+<text x="879.0" y="261" text-anchor="middle">14</text>
+<path class="bar" d="M909.3,244 V237.3 q0,-4.0 4.0,-4.0 H942.0 q4.0,0 4.0,4.0 V244 Z"/>
+<text class="value" x="927.7" y="228.3" text-anchor="middle">1.2</text>
+<text x="927.7" y="261" text-anchor="middle">30</text>
+<line class="axis" x1="660" x2="952" y1="244" y2="244"/>
+<text x="806.0" y="280" text-anchor="middle">days without a read</text>
+</svg>

@@ -305,8 +305,9 @@ def alive_workers() -> list[sqlite3.Row]:
 
 def mark_worker_dead(worker_id: str) -> bool:
     """Mark an alive worker dead. True if it changed."""
+    changed = execute("UPDATE workers SET status = 'dead' WHERE id = ? AND status = 'alive'", (worker_id,)) == 1
     _bad_news()
-    return execute("UPDATE workers SET status = 'dead' WHERE id = ? AND status = 'alive'", (worker_id,)) == 1
+    return changed
 
 
 def forget_worker(worker_id: str) -> int | None:
@@ -599,14 +600,14 @@ def upsert_replica(chunk_id: str, worker_id: str, state: str) -> bool:
 
 
 def _bad_news() -> None:
-    """Something broke: the next status request must not get an answer from before that."""
-    global _summary
-    _summary = (0.0, _summary[1])
+    """Something broke, and it is recorded: the next status request must not get an answer from before that."""
+    global _news
+    _news += 1
 
 
 def mark_replica_corrupt(chunk_id: str, worker_id: str) -> None:
-    _bad_news()
     execute("UPDATE replicas SET state = 'corrupt' WHERE chunk_id = ? AND worker_id = ?", (chunk_id, worker_id))
+    _bad_news()
 
 
 def delete_replica(chunk_id: str, worker_id: str) -> bool:
@@ -639,16 +640,30 @@ def available_copies_on(worker_id: str) -> int:
     return query_one("SELECT COUNT(*) AS n FROM replicas WHERE worker_id = ? AND state = 'ok'", (worker_id,))["n"]
 
 
-_summary: tuple[float, dict] = (0.0, {})
+_news = 0  # grows whenever _bad_news() is called
+_summary: tuple[float, int, dict] = (float("-inf"), 0, {})  # monotonic time, _news then, the answer
 
 
 def summary(max_age: float = 0.0) -> dict:
     """Cluster-wide counts for status and metrics. Slow on big clusters: call it from a thread."""
     global _summary
-    if time.time() - _summary[0] <= max_age:
-        return _summary[1]
-    started = time.time()
-    totals = scan_sync("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b FROM objects WHERE status = 'complete'")[0]
+    if time.monotonic() - _summary[0] <= max_age and _summary[1] == _news:
+        return _summary[2]
+    started, news = time.monotonic(), _news
+    c = sqlite3.connect(_path, isolation_level=None)
+    try:
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA query_only=ON")
+        c.execute("BEGIN")  # one snapshot: otherwise a worker could die between two of the counts
+        s = _count(lambda sql: c.execute(sql).fetchall())
+    finally:
+        c.close()
+    _summary = (started, news, s)
+    return s
+
+
+def _count(scan) -> dict:
+    totals = scan("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b FROM objects WHERE status = 'complete'")[0]
     # can_lose: how many more workers a chunk survives. -1 = it cannot be read now.
     chunks = {"healthy": 0, "under_replicated": 0, "unavailable": 0, "over_replicated": 0}
     can_lose: dict[int, int] = {}
@@ -658,24 +673,22 @@ def summary(max_age: float = 0.0) -> dict:
         chunks["unavailable" if spare < 0 else "under_replicated" if spare < target else "over_replicated" if extra else "healthy"] += n
 
     rf = config.REPLICATION_FACTOR
-    for r in scan_sync(f"SELECT avail, COUNT(*) AS n FROM ({_AVAIL}) WHERE stripe IS NULL GROUP BY avail"):
+    for r in scan(f"SELECT avail, COUNT(*) AS n FROM ({_AVAIL}) WHERE stripe IS NULL GROUP BY avail"):
         tally(r["n"], r["avail"] - 1, rf - 1, r["avail"] > rf)
-    for r in scan_sync(f"SELECT k, blocks, good, extra, COUNT(*) AS n FROM (SELECT k, COUNT(*) AS blocks, SUM(avail > 0) AS good,"
+    for r in scan(f"SELECT k, blocks, good, extra, COUNT(*) AS n FROM (SELECT k, COUNT(*) AS blocks, SUM(avail > 0) AS good,"
                        f" MAX(avail) > 1 AS extra FROM ({_AVAIL}) WHERE stripe IS NOT NULL GROUP BY object_id, stripe)"
                        " GROUP BY k, blocks, good, extra"):
         tally(r["n"] * r["k"], r["good"] - r["k"], r["blocks"] - r["k"], bool(r["extra"]))
-    classes = {r["storage_class"]: {"objects": r["n"], "bytes": r["b"]} for r in scan_sync(
+    classes = {r["storage_class"]: {"objects": r["n"], "bytes": r["b"]} for r in scan(
         "SELECT storage_class, COUNT(*) AS n, SUM(size) AS b FROM objects WHERE status = 'complete' GROUP BY storage_class")}
-    s = {
+    return {
         "objects": totals["n"], "bytes": totals["b"], "chunks": chunks, "can_lose": can_lose, "classes": classes,
-        "stored_bytes": scan_sync("SELECT COALESCE(SUM(c.stored), 0) AS b FROM replicas r JOIN chunks c ON c.id = r.chunk_id")[0]["b"],
-        "corrupt": scan_sync("SELECT COUNT(*) AS n FROM replicas WHERE state = 'corrupt'")[0]["n"],
-        "copies": {r["worker_id"]: r["n"] for r in scan_sync(
+        "stored_bytes": scan("SELECT COALESCE(SUM(c.stored), 0) AS b FROM replicas r JOIN chunks c ON c.id = r.chunk_id")[0]["b"],
+        "corrupt": scan("SELECT COUNT(*) AS n FROM replicas WHERE state = 'corrupt'")[0]["n"],
+        "copies": {r["worker_id"]: r["n"] for r in scan(
             "SELECT worker_id, COUNT(*) AS n FROM replicas WHERE state = 'ok' GROUP BY worker_id")},
-        "workers": [dict(w) for w in list_workers()],
+        "workers": [dict(w) for w in scan("SELECT * FROM workers ORDER BY id")],
     }
-    _summary = (started, s)
-    return s
 
 
 # ---- Custom metadata ----

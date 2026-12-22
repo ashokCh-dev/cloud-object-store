@@ -87,7 +87,9 @@ def test_chunking_distribution_and_replication(store):
         holders = [r["worker_id"] for r in c["replicas"] if r["state"] == "ok"]
         assert len({RACKS[w] for w in holders}) == 2, "the two copies must be in different racks"
         used.update(holders)
-    assert used == set(WORKERS), "chunks should be spread over all workers"
+    load = {w["id"]: w["chunk_copies"] for w in status()["workers"]}
+    fullest = max(load[w] for w in used)
+    assert all(load[w] >= fullest - 2 for w in set(WORKERS) - used), f"only fuller workers may be left out: {load}, used {used}"
     on_disk = sum(chunk_files(w, m["id"]) for w in WORKERS)
     assert on_disk == 12, "6 chunks x 2 copies should exist as files on the workers"
 

@@ -1,0 +1,32 @@
+{
+ "what": "failure",
+ "label": "default",
+ "when": "2026-12-22 21:38",
+ "workers": 6,
+ "replication_factor": 2,
+ "erasure_code": "3+2",
+ "rows": [
+  {
+   "class": "replicated",
+   "data_mb": 256,
+   "disk_mb": 512,
+   "chunks_lost": 85,
+   "noticed_s": 10.2,
+   "repair_s": 1.8,
+   "chunks_read": 95,
+   "read_per_lost": 1.12,
+   "repair_mb_s": 46
+  },
+  {
+   "class": "erasure",
+   "data_mb": 256,
+   "disk_mb": 432,
+   "chunks_lost": 72,
+   "noticed_s": 13.1,
+   "repair_s": 2.9,
+   "chunks_read": 216,
+   "read_per_lost": 3.0,
+   "repair_mb_s": 25
+  }
+ ]
+}

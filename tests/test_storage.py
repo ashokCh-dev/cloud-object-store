@@ -506,6 +506,28 @@ def test_a_clock_that_jumps_does_not_kill_workers(fleet, monkeypatch):
     asyncio.run(run())
 
 
+def test_status_is_one_consistent_snapshot(fleet, monkeypatch):
+    async def run():
+        await put(b"s" * 12_000)
+    asyncio.run(run())
+    count = _db._count
+
+    def interrupted(scan):
+        def slow(sql):
+            rows = scan(sql)
+            if "stripe IS NULL" in sql:
+                kill(fleet, "worker2")  # after the chunks were counted, before the workers are listed
+            return rows
+        return count(slow)
+    monkeypatch.setattr(_db, "_count", interrupted)
+    s = _db.summary()
+    alive = sum(w["status"] == "alive" for w in s["workers"])
+    assert (alive, s["chunks"]["under_replicated"] > 0) in [(4, False), (3, True)]
+    monkeypatch.setattr(_db, "_count", count)
+    _db._bad_news()
+    assert _db.summary(max_age=60)["chunks"]["under_replicated"] > 0, "bad news must not be hidden by the cache"
+
+
 def test_repair_waits_for_a_worker_that_may_return(fleet, monkeypatch):
     monkeypatch.setattr(config, "REPAIR_DELAY", 60)
 

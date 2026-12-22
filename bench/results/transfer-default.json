@@ -1,0 +1,194 @@
+{
+ "what": "transfer",
+ "label": "default",
+ "when": "2026-12-22 21:41",
+ "workers": 6,
+ "replication_factor": 2,
+ "erasure_code": "3+2",
+ "rows": [
+  {
+   "class": "replicated",
+   "size": 4096,
+   "upload": {
+    "ms": 32.0,
+    "p95_ms": 39.2,
+    "mb_s": 0.1,
+    "n": 40
+   },
+   "download": {
+    "ms": 3.6,
+    "p95_ms": 6.8,
+    "mb_s": 1.1,
+    "n": 40
+   },
+   "disk_per_byte": 2.01,
+   "download_worker_down": {
+    "ms": 4.4,
+    "p95_ms": 5.9,
+    "mb_s": 0.9,
+    "n": 40
+   }
+  },
+  {
+   "class": "erasure",
+   "size": 4096,
+   "upload": {
+    "ms": 32.6,
+    "p95_ms": 45.3,
+    "mb_s": 0.1,
+    "n": 40
+   },
+   "download": {
+    "ms": 3.9,
+    "p95_ms": 7.1,
+    "mb_s": 1.0,
+    "n": 40
+   },
+   "disk_per_byte": 3.02,
+   "download_worker_down": {
+    "ms": 4.4,
+    "p95_ms": 5.1,
+    "mb_s": 0.9,
+    "n": 40
+   }
+  },
+  {
+   "class": "replicated",
+   "size": 1048576,
+   "upload": {
+    "ms": 39.5,
+    "p95_ms": 44.8,
+    "mb_s": 25.3,
+    "n": 25
+   },
+   "download": {
+    "ms": 9.6,
+    "p95_ms": 11.2,
+    "mb_s": 104.7,
+    "n": 25
+   },
+   "disk_per_byte": 2.0,
+   "download_worker_down": {
+    "ms": 9.6,
+    "p95_ms": 11.3,
+    "mb_s": 103.8,
+    "n": 25
+   }
+  },
+  {
+   "class": "erasure",
+   "size": 1048576,
+   "upload": {
+    "ms": 44.3,
+    "p95_ms": 51.1,
+    "mb_s": 22.6,
+    "n": 25
+   },
+   "download": {
+    "ms": 9.4,
+    "p95_ms": 12.2,
+    "mb_s": 105.9,
+    "n": 25
+   },
+   "disk_per_byte": 3.0,
+   "download_worker_down": {
+    "ms": 11.5,
+    "p95_ms": 13.4,
+    "mb_s": 86.7,
+    "n": 25
+   }
+  },
+  {
+   "class": "replicated",
+   "size": 16777216,
+   "upload": {
+    "ms": 188.9,
+    "p95_ms": 223.8,
+    "mb_s": 84.7,
+    "n": 10
+   },
+   "download": {
+    "ms": 76.1,
+    "p95_ms": 78.9,
+    "mb_s": 210.2,
+    "n": 10
+   },
+   "disk_per_byte": 2.0,
+   "download_worker_down": {
+    "ms": 72.2,
+    "p95_ms": 79.7,
+    "mb_s": 221.5,
+    "n": 10
+   }
+  },
+  {
+   "class": "erasure",
+   "size": 16777216,
+   "upload": {
+    "ms": 293.6,
+    "p95_ms": 327.8,
+    "mb_s": 54.5,
+    "n": 10
+   },
+   "download": {
+    "ms": 76.6,
+    "p95_ms": 83.2,
+    "mb_s": 208.9,
+    "n": 10
+   },
+   "disk_per_byte": 1.75,
+   "download_worker_down": {
+    "ms": 97.7,
+    "p95_ms": 106.4,
+    "mb_s": 163.8,
+    "n": 10
+   }
+  },
+  {
+   "class": "replicated",
+   "size": 67108864,
+   "upload": {
+    "ms": 702.6,
+    "p95_ms": 726.5,
+    "mb_s": 91.1,
+    "n": 5
+   },
+   "download": {
+    "ms": 310.2,
+    "p95_ms": 312.9,
+    "mb_s": 206.3,
+    "n": 5
+   },
+   "disk_per_byte": 2.0,
+   "download_worker_down": {
+    "ms": 296.2,
+    "p95_ms": 296.9,
+    "mb_s": 216.1,
+    "n": 5
+   }
+  },
+  {
+   "class": "erasure",
+   "size": 67108864,
+   "upload": {
+    "ms": 1220.4,
+    "p95_ms": 1222.2,
+    "mb_s": 52.4,
+    "n": 5
+   },
+   "download": {
+    "ms": 295.8,
+    "p95_ms": 303.1,
+    "mb_s": 216.3,
+    "n": 5
+   },
+   "disk_per_byte": 1.69,
+   "download_worker_down": {
+    "ms": 383.3,
+    "p95_ms": 388.0,
+    "mb_s": 167.0,
+    "n": 5
+   }
+  }
+ ]
+}

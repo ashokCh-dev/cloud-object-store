@@ -1,0 +1,21 @@
+{
+ "what": "failure",
+ "label": "rf3",
+ "when": "2026-12-22 21:40",
+ "workers": 6,
+ "replication_factor": 3,
+ "erasure_code": "3+2",
+ "rows": [
+  {
+   "class": "replicated",
+   "data_mb": 256,
+   "disk_mb": 768,
+   "chunks_lost": 128,
+   "noticed_s": 9.1,
+   "repair_s": 5.8,
+   "chunks_read": 128,
+   "read_per_lost": 1.0,
+   "repair_mb_s": 22
+  }
+ ]
+}

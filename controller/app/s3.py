@@ -123,7 +123,8 @@ async def _handle(request: Request) -> Response:
     access_key, signed = verify(request.method, raw_path, raw_query, headers, _secret_of)
     account = db.get_s3_key(access_key)
     user = Principal(account["username"], account["role"])
-    q = dict(parse_query(raw_query))
+    # A presigned URL carries its signature in the query; that is not part of the operation.
+    q = {k: v for k, v in parse_query(raw_query) if not k.startswith("X-Amz-")}
     bucket, _, key = unquote(raw_path).lstrip("/").partition("/")
     method = request.method
     if not bucket:
@@ -204,8 +205,7 @@ async def _bucket(request: Request, method: str, name: str, q: dict, headers: di
                            for u in db.list_uploads(None, name))
             return _xml("ListMultipartUploadsResult", _tag("Bucket", name) + _tag("IsTruncated", "false") + rows)
         if q.keys() <= {"list-type", "prefix", "delimiter", "max-keys", "continuation-token", "start-after", "marker",
-                        "encoding-type", "fetch-owner", "X-Amz-Algorithm", "X-Amz-Credential", "X-Amz-Date", "X-Amz-Expires",
-                        "X-Amz-SignedHeaders", "X-Amz-Signature"}:
+                        "encoding-type", "fetch-owner"}:
             return await run_in_threadpool(_list_objects, name, q)
     raise S3Error(501, "NotImplemented", "this bucket operation is not supported")
 

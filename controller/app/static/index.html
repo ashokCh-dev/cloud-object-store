@@ -29,7 +29,7 @@ body {
   background: var(--bg); color: var(--text);
   font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
 }
-button, input, textarea { font: inherit; color: inherit; }
+button, input, textarea, select { font: inherit; color: inherit; }
 .mono { font-family: var(--mono); font-size: 12.5px; }
 .muted { color: var(--muted); }
 
@@ -80,7 +80,7 @@ main { max-width: 1400px; margin: 0 auto; padding: 20px 24px 40px; display: grid
 .stat.ok .value { color: var(--ok); }
 
 /* ---- workers ---- */
-.workers { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.workers { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
 .worker { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; background: var(--panel); box-shadow: var(--shadow); border-left: 4px solid var(--ok); }
 .worker.dead { border-left-color: var(--bad); background: color-mix(in srgb, var(--bad-bg) 55%, var(--panel)); }
 .worker .top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
@@ -160,6 +160,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-sp
 .map th { padding: 8px 12px; }
 .cell { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: 74px; height: 24px; padding: 0 8px; border-radius: 6px; font-size: 11.5px; font-weight: 600; }
 .cell.ok { background: var(--ok-bg); color: var(--ok); }
+.cell.parity { background: var(--accent-soft); color: var(--accent); }
 .cell.corrupt { background: var(--bad-bg); color: var(--bad); }
 .cell.offline { background: var(--idle-bg); color: var(--idle); text-decoration: line-through; }
 .cell.none { color: var(--border); font-weight: 400; }
@@ -227,7 +228,7 @@ footer a { color: var(--accent); }
     <div class="brand">
       <svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="5" width="26" height="6" rx="2" fill="var(--accent)"/><rect x="3" y="13" width="26" height="6" rx="2" fill="var(--accent)" opacity=".7"/><rect x="3" y="21" width="26" height="6" rx="2" fill="var(--accent)" opacity=".45"/></svg>
       <div>
-        <h1>Mini Distributed Object Store</h1>
+        <h1>Distributed Object Store</h1>
         <div class="sub" id="topology">Controller console</div>
       </div>
     </div>
@@ -245,10 +246,10 @@ footer a { color: var(--accent); }
 
   <section class="stats admin-only" aria-label="Summary">
     <div class="stat"><div class="label">Objects</div><div class="value" id="sObjects">–</div></div>
-    <div class="stat"><div class="label">Chunks</div><div class="value" id="sChunks">–</div></div>
-    <div class="stat" id="sHealthyBox"><div class="label">Fully replicated</div><div class="value" id="sHealthy">–</div></div>
-    <div class="stat" id="sUnderBox"><div class="label">Under-replicated</div><div class="value" id="sUnder">–</div></div>
-    <div class="stat" id="sUnavailBox"><div class="label">Unavailable</div><div class="value" id="sUnavail">–</div></div>
+    <div class="stat"><div class="label">On disk</div><div class="value" id="sDisk">–</div></div>
+    <div class="stat" id="sHealthyBox"><div class="label">Protected chunks</div><div class="value" id="sHealthy">–</div></div>
+    <div class="stat" id="sUnderBox"><div class="label">Missing a copy</div><div class="value" id="sUnder">–</div></div>
+    <div class="stat" id="sUnavailBox"><div class="label">Unreadable</div><div class="value" id="sUnavail">–</div></div>
     <div class="stat" id="sCorruptBox"><div class="label">Corrupt copies</div><div class="value" id="sCorrupt">–</div></div>
   </section>
 
@@ -262,11 +263,19 @@ footer a { color: var(--accent); }
           <label class="drop" id="drop">
             <input type="file" id="fileInput" hidden>
             <div><strong>Choose a file</strong> or drag it here</div>
-            <div class="file" id="fileName">Any type of file. It is split into 1 MB chunks, each stored on 2 workers.</div>
+            <div class="file" id="fileName">Any type of file. It is split into 1 MB chunks, encrypted, and stored on several workers.</div>
           </label>
           <div class="form-row">
             <label for="metaInput">Custom metadata (optional, one key=value per line)</label>
             <textarea class="input" id="metaInput" placeholder="owner=ashok&#10;project=cloud"></textarea>
+          </div>
+          <div class="form-row">
+            <label for="classInput">Storage class</label>
+            <select class="input" id="classInput">
+              <option value="auto">Automatic: replicated, and erasure coded once nobody reads it</option>
+              <option value="replicated">Replicated: full copies on several workers</option>
+              <option value="erasure">Erasure coded: less disk space, survives more failures</option>
+            </select>
           </div>
           <div class="upload-actions">
             <button class="btn primary" id="uploadBtn" disabled>Upload</button>
@@ -299,6 +308,11 @@ footer a { color: var(--accent); }
           <div id="dBody" hidden>
             <div class="fields" id="dFields"></div>
 
+            <div class="form-row" id="classRow">
+              <label for="dClass">Storage class</label>
+              <select class="input" id="dClass"><option value="auto">Automatic</option><option value="replicated">Replicated</option><option value="erasure">Erasure coded</option></select>
+            </div>
+
             <div class="section-title">Custom metadata</div>
             <div class="kv"><table><tbody id="dMeta"></tbody></table></div>
             <form class="kv-add" id="metaForm" autocomplete="off">
@@ -311,6 +325,7 @@ footer a { color: var(--accent); }
             <div class="kv table-wrap"><table class="map"><thead id="mapHead"></thead><tbody id="mapBody"></tbody></table></div>
             <div class="legend">
               <span><span class="cell ok">copy <span class="ord">1st</span></span> intact copy (read order)</span>
+              <span id="lParity"><span class="cell parity">parity</span> computed from the chunks above it; replaces any of them</span>
               <span><span class="cell corrupt">corrupt</span> failed checksum</span>
               <span><span class="cell offline">offline</span> worker down</span>
             </div>
@@ -336,7 +351,7 @@ footer a { color: var(--accent); }
   <form class="login" id="loginForm" autocomplete="on">
     <div class="brand">
       <svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="5" width="26" height="6" rx="2" fill="var(--accent)"/><rect x="3" y="13" width="26" height="6" rx="2" fill="var(--accent)" opacity=".7"/><rect x="3" y="21" width="26" height="6" rx="2" fill="var(--accent)" opacity=".45"/></svg>
-      <strong>Mini Distributed Object Store</strong>
+      <strong>Distributed Object Store</strong>
     </div>
     <h2>Sign in</h2>
     <p id="loginMsg">Sign in to manage your objects.</p>
@@ -417,28 +432,29 @@ function toast(msg, isErr = false) {
 // ---------- cluster status ----------
 function renderStatus(s) {
   state.workers = s.workers.map((w) => w.id).sort();
-  $("topology").textContent = `1 controller · ${s.workers_total} workers (${s.workers_alive} alive) · replication factor ${s.replication_factor} · 1 MB chunks`;
+  $("topology").textContent = `${s.workers_alive} of ${s.workers_total} workers alive, in ${new Set(s.workers.map((w) => w.rack || w.id)).size} racks · ${s.replication_factor} copies${s.erasure_code ? ` or ${s.erasure_code} erasure coding` : ""}`;
 
   const c = s.chunks;
   const h = $("health");
   if (c.unavailable > 0) { h.className = "pill bad admin-only"; h.textContent = "Data unavailable"; }
-  else if (!s.replication_factor_maintained) { h.className = "pill warn admin-only"; h.textContent = "Replication factor NOT maintained"; }
-  else { h.className = "pill ok admin-only"; h.textContent = "Replication factor maintained"; }
+  else if (!s.replication_factor_maintained) { h.className = "pill warn admin-only"; h.textContent = "Protection reduced"; }
+  else { h.className = "pill ok admin-only"; h.textContent = "Fully protected"; }
 
   const b = $("banner");
   const msgs = [];
-  if (c.unavailable > 0) msgs.push(`${c.unavailable} chunk(s) have no intact copy on an alive worker. Downloads of their objects return 503 until a worker holding them returns.`);
+  if (c.unavailable > 0) msgs.push(`${c.unavailable} chunk(s) cannot be read. Downloads of their objects return 503 until a worker holding them returns.`);
   if (c.under_replicated > 0) {
-    msgs.push(`${c.under_replicated} chunk(s) have only one available copy.` +
-      (s.repair_starts_in_seconds > 0 ? ` Re-replication starts in ${Math.ceil(s.repair_starts_in_seconds)} s unless the worker returns.` : " Re-replicating now."));
+    msgs.push(`${c.under_replicated} chunk(s) lost a copy or a part of their stripe.` +
+      (s.repair_starts_in_seconds > 0 ? ` Repair starts in ${Math.ceil(s.repair_starts_in_seconds)} s unless the worker returns.` : " Repairing now."));
   }
   if (s.workers_alive < s.replication_factor) msgs.push(`Only ${s.workers_alive} worker(s) alive: uploads are rejected with 503.`);
   b.className = "banner admin-only" + (msgs.length ? " show " + (c.unavailable > 0 ? "bad" : "warn") : "");
   b.textContent = msgs.join(" ");
 
   $("sObjects").textContent = s.objects;
-  $("sChunks").textContent = c.total;
-  $("sHealthy").textContent = c.healthy;
+  $("sDisk").textContent = fmtBytes(s.stored_bytes);
+  $("sDisk").title = `${fmtBytes(s.logical_bytes)} of objects take ${fmtBytes(s.stored_bytes)} on disk` + (s.logical_bytes ? ` (${(s.stored_bytes / s.logical_bytes).toFixed(2)}x)` : "");
+  $("sHealthy").textContent = `${c.healthy}/${c.total}`;
   $("sUnder").textContent = c.under_replicated;
   $("sUnavail").textContent = c.unavailable;
   $("sCorrupt").textContent = s.corrupt_replicas;
@@ -453,8 +469,9 @@ function renderStatus(s) {
     return `<div class="worker ${alive ? "" : "dead"}">
       <div class="top"><span class="name">${esc(w.id)}</span><span class="pill ${alive ? "ok" : "bad"}">${alive ? "Alive" : "Dead"}</span></div>
       <dl>
+        <dt>Rack</dt><dd>${esc(w.rack || "–")}</dd>
         <dt>Last heartbeat</dt><dd>${hb < 1 ? "just now" : hb.toFixed(0) + " s ago"}</dd>
-        <dt>Chunk copies</dt><dd>${w.chunk_copies}</dd>
+        <dt>Chunks</dt><dd>${w.chunk_copies}</dd>
         <dt>Disk free</dt><dd>${fmtBytes(w.disk_free_bytes)}</dd>
       </dl></div>`;
   }).join("") || `<div class="empty">No workers have registered yet.</div>`;
@@ -466,7 +483,7 @@ function renderObjects(list) {
   if (!changed("objects", [list.objects, state.selected])) return;
   $("objects").innerHTML = list.objects.map((o) => `
     <tr data-id="${esc(o.id)}" class="${o.id === state.selected ? "sel" : ""}">
-      <td><div class="oname" title="${esc(o.name)}">${esc(o.name)}</div><div class="oid">${esc(o.id)}${auth.enabled && isAdmin() ? " · " + esc(o.owner || "no owner") : ""}</div></td>
+      <td><div class="oname" title="${esc(o.name)}">${esc(o.name)}</div><div class="oid">${esc(o.id)}${auth.enabled && isAdmin() ? " · " + esc(o.owner || "no owner") : ""}${o.bucket ? " · bucket " + esc(o.bucket) : ""}${o.storage_class === "erasure" ? " · erasure coded" : ""}</div></td>
       <td class="num">${fmtBytes(o.size)}</td>
       <td class="muted"><div class="otype" title="${esc(o.content_type)}">${esc(o.content_type)}</div></td>
       <td class="num muted" title="${esc(fmtDate(o.created_at))}">${esc(fmtShortDate(o.created_at))}</td>
@@ -522,10 +539,16 @@ function renderDetails(m) {
     field("Size", `${fmtBytes(m.size)} <span class="muted">(${m.size.toLocaleString()} bytes)</span>`, "", m.size + " bytes") +
     field("Content type", esc(m.content_type)) +
     field("Chunks", `${m.num_chunks} × up to ${fmtBytes(m.chunk_size)}`) +
+    field("Encrypted at rest", m.encrypted ? "yes" : "no") +
+    (m.bucket ? field("S3 location", esc(`s3://${m.bucket}/${m.key}`), "wide") : "") +
     field("Checksum (SHA-256)", `<span class="mono">${esc(m.checksum)}</span>`, "", m.checksum) +
     field("Created", esc(fmtDate(m.created_at))) +
     field("Last modified", esc(fmtDate(m.modified_at))) +
     (auth.enabled ? field("Owner", esc(m.owner || "– (uploaded before sign-in existed)")) : "");
+
+  const sc = $("dClass");
+  if (document.activeElement !== sc) sc.value = m.storage_class_chosen_by === "user" ? m.storage_class : "auto";
+  sc.options[0].textContent = `Automatic (now ${m.storage_class === "erasure" ? "erasure coded" : "replicated"})`;
 
   const meta = Object.entries(m.custom_metadata);
   $("dMeta").innerHTML = meta.map(([k, v]) => `
@@ -535,9 +558,22 @@ function renderDetails(m) {
 
   // Admins get the worker list from cluster status; users see the workers holding their chunks.
   const workers = state.workers.length ? state.workers
-    : [...new Set(m.chunks.flatMap((c) => c.replicas.map((r) => r.worker_id)))].sort();
+    : [...new Set([...m.chunks, ...m.parity_chunks].flatMap((c) => c.replicas.map((r) => r.worker_id)))].sort();
   $("mapHead").innerHTML = `<tr><th>Chunk</th><th class="num">Size</th>${workers.map((w) => `<th class="w">${esc(w)}</th>`).join("")}<th class="num">Available</th></tr>`;
-  $("mapBody").innerHTML = m.chunks.map((c) => {
+  $("lParity").hidden = !m.parity_chunks.length;
+  // Show each stripe's parity chunks right after its data chunks.
+  const rows = [], usable = (c) => c.replicas.some((r) => r.state === "ok" && r.worker_status === "alive");
+  m.chunks.forEach((c, i) => {
+    rows.push(c);
+    const next = m.chunks[i + 1];
+    if (c.stripe !== undefined && (!next || next.stripe !== c.stripe)) rows.push(...m.parity_chunks.filter((p) => p.stripe === c.stripe));
+  });
+  const stripes = {};
+  for (const c of rows) if (c.stripe !== undefined) {
+    const s = stripes[c.stripe] ??= { blocks: 0, good: 0, k: 0 };
+    s.blocks++; s.good += usable(c); s.k += c.index !== undefined;
+  }
+  $("mapBody").innerHTML = rows.map((c) => {
     let available = 0, order = 0;
     const byWorker = {};
     for (const r of c.replicas) {
@@ -550,12 +586,25 @@ function renderDetails(m) {
       if (!r) return `<td class="w"><span class="cell none">·</span></td>`;
       if (r.state === "corrupt") return `<td class="w"><span class="cell corrupt">corrupt</span></td>`;
       if (r.worker_status !== "alive") return `<td class="w"><span class="cell offline">offline</span></td>`;
-      return `<td class="w"><span class="cell ok" title="Read ${r.order === 1 ? "first" : "if the first copy fails"}">copy <span class="ord">${r.order === 1 ? "1st" : r.order === 2 ? "2nd" : r.order + "th"}</span></span></td>`;
+      return `<td class="w"><span class="cell ${c.index === undefined ? "parity" : "ok"}">${c.stripe !== undefined ? (c.index === undefined ? "parity" : "data") : `copy <span class="ord">${r.order === 1 ? "1st" : r.order === 2 ? "2nd" : r.order + "th"}</span>`}</span></td>`;
     }).join("");
-    const cls = available >= 2 ? "ok" : available === 1 ? "warn" : "bad";
-    return `<tr><td class="mono" title="${esc(c.id)}">#${c.index}</td><td class="num muted">${fmtBytes(c.size)}</td>${cells}<td class="num"><span class="avail ${cls}">${available}/2</span></td></tr>`;
+    const s = stripes[c.stripe], want = s ? s.blocks : m.replication_factor, have = s ? s.good : available, need = s ? s.k : 1;
+    const cls = have >= want ? "ok" : have >= need ? "warn" : "bad";
+    const name = c.index === undefined ? "parity" : "#" + c.index;
+    return `<tr><td class="mono" title="${esc(c.id)}">${name}</td><td class="num muted">${fmtBytes(c.index === undefined ? c.stored_size : c.size)}</td>${cells}<td class="num"><span class="avail ${cls}" title="${s ? `any ${need} of the stripe's ${want} chunks are enough` : "copies available"}">${have}/${want}</span></td></tr>`;
   }).join("") || `<tr><td class="muted" colspan="${workers.length + 3}">Empty object: no chunks.</td></tr>`;
 }
+
+$("dClass").addEventListener("change", async (e) => {
+  const id = state.selected, value = e.target.value;
+  e.target.blur();
+  try {
+    await api(`/objects/${encodeURIComponent(id)}/storage-class`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ storage_class: value }) });
+    toast(value === "auto" ? "The cluster decides how to store this object." : `The object is now ${value === "erasure" ? "erasure coded" : "replicated"}. Its data was not uploaded again.`);
+  } catch (err) { toast(err.message, true); }
+  state.last.meta = null;
+  await loadDetails();
+});
 
 async function patchMeta(body, okMsg) {
   try {
@@ -598,6 +647,7 @@ $("dDelete").addEventListener("click", async () => {
 const EVENT_CLASS = {
   worker_dead: "bad", corruption_detected: "bad", data_lost: "bad", replication_lost: "bad", download_failed: "bad", replica_missing: "bad",
   repair_scheduled: "warn", replication_degraded: "warn", worker_reregistered: "warn",
+  storage_class_changed: "info", worker_rejected: "bad", worker_removed: "warn", cleanup: "info",
   re_replicated: "good", corrupt_copy_removed: "good", worker_returned: "good", worker_registered: "good",
   worker_reconciled: "good", scrub_completed: "good", trimmed: "good",
   object_uploaded: "info", object_deleted: "info",
@@ -638,11 +688,33 @@ function parseMeta(text) {
   return out;
 }
 
-function uploadFile(file, meta) {
+const PART = 8 * 1048576;
+
+// Big files go in parts, so a dropped connection costs one part and not the whole upload.
+async function uploadParts(file, meta, storageClass) {
+  const json = (body) => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const up = await api("/uploads", json({ name: file.name, content_type: file.type || null, metadata: meta, storage_class: storageClass }));
+  const n = Math.ceil(file.size / PART);
+  for (let i = 0; i < n; i++) {
+    for (let attempt = 0; ; attempt++) {
+      try { await api(`/uploads/${up.upload_id}/parts/${i + 1}`, { method: "PUT", body: file.slice(i * PART, (i + 1) * PART) }); break; }
+      catch (e) {
+        if (attempt === 4 || (e.status && e.status < 500)) { api(`/uploads/${up.upload_id}`, { method: "DELETE" }).catch(() => {}); throw e; }
+        await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt));
+      }
+    }
+    $("progress").firstElementChild.style.width = (100 * (i + 1) / n) + "%";
+  }
+  return api(`/uploads/${up.upload_id}/complete`, { method: "POST" });
+}
+
+function uploadFile(file, meta, storageClass) {
+  if (file.size > 2 * PART) return uploadParts(file, meta, storageClass);
   return new Promise((resolve, reject) => {
     const fd = new FormData();
     fd.append("file", file, file.name);
     if (Object.keys(meta).length) fd.append("metadata", JSON.stringify(meta));
+    fd.append("storage_class", storageClass);
     const x = new XMLHttpRequest();
     x.open("POST", API + "/objects");
     if (auth.token) x.setRequestHeader("Authorization", "Bearer " + auth.token);
@@ -665,11 +737,11 @@ $("uploadBtn").addEventListener("click", async () => {
   btn.disabled = true; btn.textContent = "Uploading…";
   prog.classList.add("show"); prog.firstElementChild.style.width = "0";
   try {
-    const obj = await uploadFile(chosenFile, meta);
-    toast(`Uploaded "${obj.name}": ${obj.num_chunks} chunk(s), 2 copies each.`);
+    const obj = await uploadFile(chosenFile, meta, $("classInput").value);
+    toast(`Uploaded "${obj.name}": ${obj.num_chunks} chunk(s), ${obj.storage_class === "erasure" ? "erasure coded" : obj.replication_factor + " copies each"}.`);
     $("fileInput").value = ""; $("metaInput").value = "";
     chooseFile(null);
-    $("fileName").textContent = "Any type of file. It is split into 1 MB chunks, each stored on 2 workers.";
+    $("fileName").textContent = "Any type of file. It is split into 1 MB chunks, encrypted, and stored on several workers.";
     await select(obj.id);
   } catch (e) {
     toast(e.message, true);
@@ -748,7 +820,7 @@ function signOut(message) {
   $("health").className = "pill ok admin-only"; $("health").textContent = "";
   $("topology").textContent = "Controller console";
   $("objCount").textContent = "";
-  ["sObjects", "sChunks", "sHealthy", "sUnder", "sUnavail", "sCorrupt"].forEach((id) => { $(id).textContent = "–"; });
+  ["sObjects", "sDisk", "sHealthy", "sUnder", "sUnavail", "sCorrupt"].forEach((id) => { $(id).textContent = "–"; });
   $("lErr").textContent = "";
   $("loginMsg").textContent = message || "Sign in to manage your objects.";
   $("loginWrap").classList.add("show");

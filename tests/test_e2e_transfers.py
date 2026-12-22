@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import subprocess
 
 import pytest
 
@@ -99,7 +100,11 @@ def test_osc_sends_big_files_in_parts_and_resumes_a_download(cleanup):
     data = os.urandom(20 * MB + 5)
     try:
         src.write_bytes(data)
+        with pytest.raises(subprocess.CalledProcessError):
+            osc("upload", "e2e-big.bin", "--meta", "a=b", "--stop-after", "1")
+        pending = osc("uploads")["uploads"]
         o = osc("upload", "e2e-big.bin", "--meta", "a=b")
+        assert o["id"] in [u["upload_id"] for u in pending], "the second run continued the first one"
         cleanup.append(o["id"])
         assert o["etag"].endswith("-3") and o["checksum"] == hashlib.sha256(data).hexdigest()
         # an interrupted download leaves a .part file; continue from it

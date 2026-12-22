@@ -134,6 +134,13 @@ def test_presigned_urls(alice, bucket):
     assert r.status_code == 400 and "s3v4" in r.text
 
 
+def test_presigned_bucket_operations(alice):
+    name = f"e2e-{uuid.uuid4().hex[:12]}"
+    for op, method in (("create_bucket", "PUT"), ("head_bucket", "HEAD"), ("list_objects_v2", "GET"), ("delete_bucket", "DELETE")):
+        r = httpx.request(method, alice.generate_presigned_url(op, Params={"Bucket": name}))
+        assert r.status_code in (200, 204), (op, r.status_code, r.text)
+
+
 def test_access_control(alice, bucket):
     alice.put_object(Bucket=bucket, Key="private", Body=b"secret")
     bob, revoke_bob = client("bob")

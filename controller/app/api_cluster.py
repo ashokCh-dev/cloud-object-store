@@ -1,5 +1,4 @@
 """Cluster status, events and admin scrub (extensions beyond spec §5, used by the demo)."""
-import time
 
 from fastapi import APIRouter, Depends, Query
 
@@ -14,7 +13,6 @@ router = APIRouter(prefix="/api/v1", tags=["cluster"], dependencies=[Depends(req
 @router.get("/cluster/status")
 def cluster_status() -> dict:
     rf = config.REPLICATION_FACTOR
-    now = time.time()
     s = db.summary(max_age=0.2)  # several people watching must not multiply the scans
     copies, chunks = s["copies"], s["chunks"]
     under, unavailable = chunks["under_replicated"], chunks["unavailable"]
@@ -25,7 +23,7 @@ def cluster_status() -> dict:
             "url": w["url"],
             "rack": w["rack"],
             "last_heartbeat": db.iso_from_unix(w["last_heartbeat"]),
-            "seconds_since_heartbeat": round(now - w["last_heartbeat"], 1),
+            "seconds_since_heartbeat": round(db.silence(w["id"]), 1),
             "chunk_copies": copies.get(w["id"], 0),
             "reported_chunks": w["reported_chunks"],
             "disk_free_bytes": w["disk_free"],

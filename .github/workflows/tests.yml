@@ -1,0 +1,47 @@
+name: tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12", cache: pip, cache-dependency-path: "**/requirements*.txt"}
+      - run: pip install -r controller/requirements.txt -r tests/requirements.txt
+      - run: python -m pytest -q -m "not e2e"
+      - run: python bench/tiering_sim.py --objects 500   # the study still runs
+
+  end-to-end:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        tests: [tests/test_e2e.py, tests/test_e2e_s3.py tests/test_e2e_transfers.py]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12", cache: pip, cache-dependency-path: "**/requirements*.txt"}
+      - run: pip install -r controller/requirements.txt -r tests/requirements.txt
+      - run: UID=$(id -u) GID=$(id -g) docker compose up -d --build --wait
+        shell: sh   # bash does not let UID be set
+      - run: python -m pytest -q ${{ matrix.tests }}
+      - if: failure()
+        run: docker compose ps -a && docker compose logs --tail 300
+
+  separate-machines:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/cluster_sim.sh

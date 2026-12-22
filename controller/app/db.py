@@ -156,14 +156,16 @@ def iso_from_unix(ts: float) -> str:
 
 
 def init(path: str | None = None) -> None:
-    global _conn, _path
+    global _conn, _path, _opened
+    _opened = time.monotonic()
+    _heard.clear()
     _path = path or config.DB_PATH
     os.makedirs(os.path.dirname(_path) or ".", exist_ok=True)
     _conn = sqlite3.connect(_path, check_same_thread=False, isolation_level=None)
     _conn.row_factory = sqlite3.Row
     _conn.execute("PRAGMA journal_mode=WAL")
     _conn.execute("PRAGMA foreign_keys=ON")
-    _conn.execute("PRAGMA synchronous=NORMAL")
+    _conn.execute("PRAGMA synchronous=FULL")  # an upload that was confirmed must survive a power cut
     _conn.executescript(SCHEMA)
     _conn.execute("INSERT OR IGNORE INTO settings VALUES ('cluster_id', ?)", (str(uuid.uuid4()),))
 
@@ -245,6 +247,17 @@ def expire() -> None:
 
 # ---- Workers ----
 
+# When each worker was last heard from, on the monotonic clock. The wall clock can jump (time
+# synchronisation, a computer that slept), and a jump must not look like silence.
+_heard: dict[str, float] = {}
+_opened = time.monotonic()
+
+
+def silence(worker_id: str) -> float:
+    """Seconds since a worker was last heard from, or since this process started if it was not yet."""
+    return time.monotonic() - _heard.get(worker_id, _opened)
+
+
 def upsert_worker(worker_id: str, url: str, rack: str = "", capacity: int | None = None,
                   disk_free: int | None = None) -> str | None:
     """Mark a worker alive. Returns its previous status, or None if new.
@@ -264,11 +277,13 @@ def upsert_worker(worker_id: str, url: str, rack: str = "", capacity: int | None
             " registered_at = excluded.registered_at, capacity = excluded.capacity, disk_free = excluded.disk_free",
             (worker_id, url, rack, now, now_iso(), capacity, disk_free),
         )
+        _heard[worker_id] = time.monotonic()
         return row["status"] if row else None
 
 
 def record_heartbeat(worker_id: str, chunk_count: int | None, disk_free: int | None, capacity: int | None) -> bool:
     """Returns False if the worker is unknown or dead."""
+    _heard[worker_id] = time.monotonic()
     return execute(
         "UPDATE workers SET last_heartbeat = ?, reported_chunks = ?, disk_free = ?, capacity = ?"
         " WHERE id = ? AND status = 'alive'",
@@ -288,11 +303,10 @@ def alive_workers() -> list[sqlite3.Row]:
     return query("SELECT * FROM workers WHERE status = 'alive' ORDER BY id")
 
 
-def mark_worker_dead(worker_id: str, cutoff: float) -> bool:
-    """Mark an alive worker dead if its last heartbeat is older than cutoff. True if it changed."""
+def mark_worker_dead(worker_id: str) -> bool:
+    """Mark an alive worker dead. True if it changed."""
     _bad_news()
-    return execute("UPDATE workers SET status = 'dead' WHERE id = ? AND status = 'alive' AND last_heartbeat < ?",
-                   (worker_id, cutoff)) == 1
+    return execute("UPDATE workers SET status = 'dead' WHERE id = ? AND status = 'alive'", (worker_id,)) == 1
 
 
 def forget_worker(worker_id: str) -> int | None:
@@ -607,7 +621,11 @@ _AVAIL = """
                   WHERE r.chunk_id = c.id AND r.state = 'ok' AND w.status = 'alive') AS avail
     FROM chunks c JOIN objects o ON o.id = c.object_id AND o.status IN ('complete', 'uploading')
 """
-OFF_TARGET_SQL = f"SELECT * FROM ({_AVAIL}) WHERE avail <> CASE WHEN stripe IS NULL THEN ? ELSE 1 END ORDER BY avail, id"
+# Parameters: the replication factor, and a JSON list of workers that may still come back soon.
+OFF_TARGET_SQL = f"""
+    SELECT *, EXISTS (SELECT 1 FROM replicas r WHERE r.chunk_id = id AND r.worker_id IN (SELECT value FROM json_each(?2))) AS resting
+    FROM ({_AVAIL}) WHERE avail <> CASE WHEN stripe IS NULL THEN ?1 ELSE 1 END ORDER BY avail, id
+"""
 CORRUPT_SQL = """
     SELECT r.chunk_id, r.worker_id, w.url AS worker_url, c.object_id, c.stripe, c.k,
            (SELECT COUNT(*) FROM replicas g JOIN workers gw ON gw.id = g.worker_id

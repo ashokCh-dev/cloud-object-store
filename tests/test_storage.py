@@ -492,6 +492,52 @@ def test_checking_a_big_object_is_fast(fleet):
     asyncio.run(run())
 
 
+def test_a_clock_that_jumps_does_not_kill_workers(fleet, monkeypatch):
+    async def run():
+        real = time.time
+        monkeypatch.setattr(time, "time", lambda: real() + 3600)
+        await maintenance.check_liveness()
+        assert len(_db.alive_workers()) == 4
+        steady = time.monotonic
+        monkeypatch.setattr(time, "monotonic", lambda: steady() + config.WORKER_TIMEOUT + 1)
+        _db.record_heartbeat("worker1", 0, None, None)
+        await maintenance.check_liveness()
+        assert [w["id"] for w in _db.alive_workers()] == ["worker1"], "real silence still counts"
+    asyncio.run(run())
+
+
+def test_repair_waits_for_a_worker_that_may_return(fleet, monkeypatch):
+    monkeypatch.setattr(config, "REPAIR_DELAY", 60)
+
+    async def run():
+        obj = await put(b"w" * 12_000)
+        kill(fleet, "worker2")
+        maintenance._dead_since["worker2"] = time.monotonic()
+        lost = copies(obj).count(1)
+        assert lost and (await maintenance._repair())["copies_created"] == 0
+        assert maintenance._last_reported["waiting"] == lost
+        maintenance._dead_since["worker2"] -= 61
+        assert (await maintenance._repair())["copies_created"] == lost
+        assert copies(obj) == [2] * 12
+    asyncio.run(run())
+
+
+def test_repair_in_many_batches_gets_past_chunks_it_cannot_fix(ec, monkeypatch):
+    monkeypatch.setattr(config, "REPAIR_BATCH", 2)
+
+    async def run():
+        objects = [await put(os.urandom(7000), storage_class=c) for c in ("replicated", "erasure") for _ in range(4)]
+        kill(ec, "worker2")
+        first = _db.object_chunks(objects[0]["id"])[0]  # listed first, and both copies are lost
+        for r in first["replicas"]:
+            _db.mark_replica_corrupt(first["id"], r["worker_id"])
+        while (await maintenance._repair())["copies_created"]:
+            maintenance._wake.set()  # keeps asking for a fresh start: every pass must still get something done
+        bad = [c["id"] for o in objects for c in _db.object_chunks(o["id"]) if len(storage.available(c["replicas"])) < (2 if c["stripe"] is None else 1)]
+        assert bad == [first["id"]]
+    asyncio.run(run())
+
+
 def test_same_worker_id_on_two_machines_is_refused(database):
     database.upsert_worker("w", "http://10.0.0.1:9000")
     with pytest.raises(database.Conflict):

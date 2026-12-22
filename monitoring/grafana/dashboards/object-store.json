@@ -51,11 +51,11 @@
        },
        {
         "color": "#d28e05",
-        "value": 2
+        "value": 3
        },
        {
         "color": "#0aac23",
-        "value": 4
+        "value": 6
        }
       ]
      },
@@ -94,7 +94,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "sum(objstore_chunks{copies=\"1\"}) or vector(0)",
+     "expr": "sum(objstore_chunks_can_lose{workers=\"0\"}) or vector(0)",
      "legendFormat": "",
      "refId": "A"
     }
@@ -153,7 +153,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "sum(objstore_chunks{copies=\"0\"}) or vector(0)",
+     "expr": "sum(objstore_chunks{state=\"unavailable\"}) or vector(0)",
      "legendFormat": "",
      "refId": "A"
     }
@@ -309,7 +309,7 @@
    "id": 6,
    "type": "stat",
    "title": "Stored data",
-   "description": "Size of the objects, before replication",
+   "description": "Size of the objects, without copies and parity",
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -438,8 +438,8 @@
   {
    "id": 8,
    "type": "timeseries",
-   "title": "Chunks by number of available copies",
-   "description": "A dead worker moves chunks from 2 to 1; repair moves them back",
+   "title": "Chunks by how many more workers they can lose",
+   "description": "A dead worker moves chunks down by one; repair moves them back. Two copies survive 1 loss, 3+2 coding survives 2",
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -456,8 +456,8 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "objstore_chunks",
-     "legendFormat": "{{copies}} copies",
+     "expr": "objstore_chunks_can_lose",
+     "legendFormat": "{{workers}} more",
      "refId": "A"
     }
    ],
@@ -490,22 +490,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "0 copies"
-      },
-      "properties": [
-       {
-        "id": "color",
-        "value": {
-         "mode": "fixed",
-         "fixedColor": "#eb6263"
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "1 copies"
+       "options": "0 more"
       },
       "properties": [
        {
@@ -520,7 +505,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "2 copies"
+       "options": "1 more"
       },
       "properties": [
        {
@@ -535,7 +520,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "3 copies"
+       "options": "2 more"
       },
       "properties": [
        {
@@ -1121,6 +1106,232 @@
   {
    "id": 14,
    "type": "timeseries",
+   "title": "Object data by storage class",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 32,
+    "w": 8,
+    "h": 7
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "objstore_class_bytes",
+     "legendFormat": "{{storage_class}}",
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "color": {
+      "mode": "palette-classic-by-name"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#338ced",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "lineWidth": 2,
+      "fillOpacity": 60,
+      "showPoints": "never",
+      "stacking": {
+       "mode": "normal"
+      }
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "replicated"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#338ced"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "erasure"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#e76624"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 15,
+   "type": "timeseries",
+   "title": "Disk used per byte stored",
+   "description": "2 with two copies, 1.67 with 3+2 coding of large objects",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 8,
+    "y": 32,
+    "w": 8,
+    "h": 7
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "objstore_stored_bytes / objstore_logical_bytes",
+     "legendFormat": "ratio",
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "palette-classic-by-name"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#338ced",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "stacking": {
+       "mode": "none"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": false
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 16,
+   "type": "timeseries",
+   "title": "Chunks rebuilt during downloads",
+   "description": "Erasure-coded chunks whose worker did not answer",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 16,
+    "y": 32,
+    "w": 8,
+    "h": 7
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "rate(objstore_degraded_reads_total[30s])",
+     "legendFormat": "per second",
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "palette-classic-by-name"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#338ced",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "stacking": {
+       "mode": "none"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": false
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 17,
+   "type": "timeseries",
    "title": "What the cluster detected and did",
    "description": "Events in the last 30 seconds",
    "datasource": {
@@ -1260,7 +1471,7 @@
    }
   },
   {
-   "id": 15,
+   "id": 18,
    "type": "timeseries",
    "title": "Free space on each worker",
    "description": "",

@@ -39,13 +39,19 @@ CHUNK_PARALLELISM = _int("CHUNK_PARALLELISM", 4)  # chunks in flight per upload 
 MAX_TRANSFERS = _int("MAX_TRANSFERS", 64)
 TRANSFER_WAIT = _float("TRANSFER_WAIT", 10.0)
 
+# Calls to workers at the same time. More wait in line here, because a long queue inside the HTTP
+# client's connection pool keeps the event loop busy enough to make healthy connections time out.
+MAX_WORKER_CALLS = _int("MAX_WORKER_CALLS", 64)
+MAX_CALLS_PER_WORKER = _int("MAX_CALLS_PER_WORKER", 16)  # so that one that hangs cannot take every place
+
 WORKER_TIMEOUT = _float("WORKER_TIMEOUT", 10.0)  # seconds without a heartbeat before a worker is dead
 MAINTENANCE_TICK = _float("MAINTENANCE_TICK", 2.0)
 SCRUB_INTERVAL = _float("SCRUB_INTERVAL", 60.0)  # pause between full integrity scrubs
 SCRUB_PAGE = _int("SCRUB_PAGE", 64)  # chunks verified per request to a worker
 # How long a newly dead worker gets to come back before its chunks are copied elsewhere.
 REPAIR_DELAY = _float("REPAIR_DELAY", 15.0)
-REPAIR_BATCH = _int("REPAIR_BATCH", 256)  # chunks repaired per pass
+REPAIR_BATCH = _int("REPAIR_BATCH", 256)  # chunks repaired together
+REPAIR_PASS = _float("REPAIR_PASS", 20.0)  # seconds before a long repair looks at the whole cluster again
 UPLOAD_TTL = _float("UPLOAD_TTL_HOURS", 24.0) * 3600  # abandoned resumable uploads are removed after this
 TOMBSTONE_TTL = _float("TOMBSTONE_TTL_DAYS", 30.0) * 86400
 MIN_FREE_BYTES = _int("MIN_FREE_BYTES", 256 * 1024 * 1024)  # workers below this get no new chunks

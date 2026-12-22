@@ -25,6 +25,15 @@ def cleanup(alice):
         alice.delete(f"/objects/{i}")
 
 
+@pytest.mark.parametrize("server", ["controller:8000", "worker1:9000"])
+def test_idle_connection_stays_open(server):
+    """HTTP clients reuse a connection that was idle for about 5 s. A server that closes it at that moment
+    makes the next request fail for no visible reason."""
+    code = ("import http.client, time; c = http.client.HTTPConnection('%s', timeout=5); c.auto_open = 0; c.connect()\n"
+            "for pause in (0, 8):\n time.sleep(pause); c.request('GET', '/health'); r = c.getresponse(); r.read(); print(r.status)" % server)
+    assert compose("exec", "-T", "client", "python", "-c", code).split() == ["200", "200"]
+
+
 def test_ranges(alice, cleanup):
     data = os.urandom(3 * MB + 17)
     o = alice.post("/objects", files={"file": ("r.bin", data)}).json()

@@ -156,9 +156,11 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-sp
 
 /* ---- chunk map ---- */
 .map th.w, .map td.w { text-align: center; }
-.map td { padding: 6px 12px; }
-.map th { padding: 8px 12px; }
-.cell { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: 74px; height: 24px; padding: 0 8px; border-radius: 6px; font-size: 11.5px; font-weight: 600; }
+.map td { padding: 6px 6px; }
+.map td:first-child, .map th:first-child { padding-left: 12px; }
+.map td:last-child, .map th:last-child { padding-right: 12px; }
+.map th { padding: 8px 6px; }
+.cell { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: 58px; height: 24px; padding: 0 6px; border-radius: 6px; font-size: 11.5px; font-weight: 600; }
 .cell.ok { background: var(--ok-bg); color: var(--ok); }
 .cell.parity { background: var(--accent-soft); color: var(--accent); }
 .cell.corrupt { background: var(--bad-bg); color: var(--bad); }
@@ -590,7 +592,7 @@ function renderDetails(m) {
     }).join("");
     const s = stripes[c.stripe], want = s ? s.blocks : m.replication_factor, have = s ? s.good : available, need = s ? s.k : 1;
     const cls = have >= want ? "ok" : have >= need ? "warn" : "bad";
-    const name = c.index === undefined ? "parity" : "#" + c.index;
+    const name = c.index === undefined ? "P" : "#" + c.index;
     return `<tr><td class="mono" title="${esc(c.id)}">${name}</td><td class="num muted">${fmtBytes(c.index === undefined ? c.stored_size : c.size)}</td>${cells}<td class="num"><span class="avail ${cls}" title="${s ? `any ${need} of the stripe's ${want} chunks are enough` : "copies available"}">${have}/${want}</span></td></tr>`;
   }).join("") || `<tr><td class="muted" colspan="${workers.length + 3}">Empty object: no chunks.</td></tr>`;
 }
@@ -603,7 +605,7 @@ $("dClass").addEventListener("change", async (e) => {
     toast(value === "auto" ? "The cluster decides how to store this object." : `The object is now ${value === "erasure" ? "erasure coded" : "replicated"}. Its data was not uploaded again.`);
   } catch (err) { toast(err.message, true); }
   state.last.meta = null;
-  await loadDetails();
+  await refresh();
 });
 
 async function patchMeta(body, okMsg) {

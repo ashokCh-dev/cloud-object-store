@@ -13,14 +13,18 @@ from . import config
 log = logging.getLogger("controller.workers")
 
 _client: httpx.AsyncClient | None = None
+_slots: asyncio.Semaphore
+_worker_slots: dict[str, asyncio.Semaphore] = {}
 
 
 async def start() -> None:
-    global _client
+    global _client, _slots
+    _slots = asyncio.Semaphore(config.MAX_WORKER_CALLS)
+    _worker_slots.clear()
     _client = httpx.AsyncClient(
         headers={"X-Internal-Token": config.INTERNAL_TOKEN} if config.INTERNAL_TOKEN else None,
-        timeout=httpx.Timeout(10.0, connect=2.0, pool=60.0),
-        limits=httpx.Limits(max_connections=128, max_keepalive_connections=32),
+        timeout=httpx.Timeout(10.0, connect=2.0, pool=None),
+        limits=httpx.Limits(max_connections=None, max_keepalive_connections=config.MAX_WORKER_CALLS),
         verify=ssl.create_default_context(cafile=config.TLS_CA) if config.TLS_CA else True,
         trust_env=False,  # never send chunks through a proxy
     )
@@ -42,8 +46,10 @@ class ChunkFetch:
 
 async def _call(method: str, url: str, **kw) -> httpx.Response | None:
     """One request. None if there was no answer; the error is logged."""
+    worker = _worker_slots.setdefault(url.split("/internal/")[0], asyncio.Semaphore(config.MAX_CALLS_PER_WORKER))
     try:
-        return await _client.request(method, url, **kw)
+        async with worker, _slots:
+            return await _client.request(method, url, **kw)
     except httpx.HTTPError as e:
         log.warning("%s %s failed: %r", method, url, e)
         return None

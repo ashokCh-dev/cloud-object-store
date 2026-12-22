@@ -2,9 +2,9 @@ groups:
   - name: object-store
     rules:
       - alert: DataUnavailable
-        expr: sum(objstore_chunks{copies="0"}) > 0
+        expr: sum(objstore_chunks{state="unavailable"}) > 0
         labels: {severity: critical}
-        annotations: {summary: "{{ $value }} chunks have no available copy; some objects cannot be read"}
+        annotations: {summary: "{{ $value }} chunks cannot be read or rebuilt; some objects cannot be read"}
       - alert: ControllerDown
         expr: up{job="controller"} == 0
         for: 15s
@@ -15,10 +15,10 @@ groups:
         labels: {severity: warning}
         annotations: {summary: "Worker {{ $labels.worker }} ({{ $labels.rack }}) is dead"}
       - alert: RepairNotFinishing
-        expr: sum(objstore_chunks{copies="1"}) > 0
+        expr: sum(objstore_chunks{state="under_replicated"}) > 0
         for: 10m
         labels: {severity: warning}
-        annotations: {summary: "{{ $value }} chunks have had only one copy for 10 minutes"}
+        annotations: {summary: "{{ $value }} chunks have been missing copies for 10 minutes"}
       - alert: CorruptionFound
         expr: increase(objstore_events_total{type="corruption_detected"}[10m]) > 0
         labels: {severity: warning}

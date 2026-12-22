@@ -38,6 +38,7 @@ services:
       TIERING: ${TIERING:-true}           # erasure-code objects that nobody reads
       COLD_AFTER_HOURS: ${COLD_AFTER_HOURS:-168}
       HOT_READS: ${HOT_READS:-3}
+      HOT_WINDOW_HOURS: ${HOT_WINDOW_HOURS:-24}
       TIER_INTERVAL: ${TIER_INTERVAL:-60}
       ENCRYPTION: ${ENCRYPTION:-true}
       MASTER_KEY: ${MASTER_KEY:-}         # empty: generated once and kept on the volume

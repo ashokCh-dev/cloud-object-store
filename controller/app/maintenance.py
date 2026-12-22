@@ -12,8 +12,10 @@ reconciliation change copies under the same lock, so they never act on a chunk a
 """
 import asyncio
 import contextlib
+import json
 import logging
 import time
+from collections import Counter
 
 from . import config, db, metrics, storage, workers
 from .chunking import object_id_of
@@ -25,11 +27,10 @@ _wake = asyncio.Event()
 _lock = asyncio.Lock()        # repair pass, or applying one page of reconciliation
 _scrub_lock = asyncio.Lock()  # one full scrub at a time
 _tasks: list[asyncio.Task] = []
-_started_at = 0.0
 # Workers whose chunks have not been checked since they registered. Their copies serve reads
 # (every read is verified) but are not trusted when deciding to destroy other copies.
 _unverified: set[str] = set()
-# When each worker was marked dead by this process. Not persisted: after a controller restart,
+# When each worker was marked dead by this process, on the monotonic clock. Not persisted: after a controller restart,
 # dead workers count as long dead and repair starts at once.
 _dead_since: dict[str, float] = {}
 _degraded_since: float | None = None
@@ -51,13 +52,11 @@ def request_reconcile(worker_id: str) -> None:
 
 def repair_wait_remaining() -> float:
     """Seconds until the most recently dead worker's chunks may be copied elsewhere."""
-    now = time.time()
+    now = time.monotonic()
     return max([0.0, *(t + config.REPAIR_DELAY - now for t in _dead_since.values())])
 
 
 async def start() -> None:
-    global _started_at
-    _started_at = time.time()
     _unverified.update(w["id"] for w in db.alive_workers())  # they will not register again by themselves
     await storage.refresh_counts()
     _tasks[:] = [asyncio.create_task(_every(fn, wait), name=fn.__name__) for fn, wait in (
@@ -110,18 +109,16 @@ def _some(items: list[str]) -> str:
 
 async def check_liveness() -> None:
     global _degraded_since
-    now = time.time()
-    if now - _started_at < config.WORKER_TIMEOUT:
-        return  # after a controller restart, give workers time to send a heartbeat
-    cutoff = now - config.WORKER_TIMEOUT
+    now = time.monotonic()
     for w in db.alive_workers():
-        if w["last_heartbeat"] < cutoff and db.mark_worker_dead(w["id"], cutoff):
+        silent = db.silence(w["id"])
+        if silent > config.WORKER_TIMEOUT and db.mark_worker_dead(w["id"]):
             _dead_since[w["id"]] = now
             affected = db.available_copies_on(w["id"])
             if affected and _degraded_since is None:
-                _degraded_since = w["last_heartbeat"]
+                _degraded_since = now - silent
             wait = f"; re-replication starts in {config.REPAIR_DELAY:.0f}s unless it returns" if config.REPAIR_DELAY else ""
-            db.add_event("worker_dead", f"{w['id']} missed heartbeats for {now - w['last_heartbeat']:.0f}s and is marked dead; "
+            db.add_event("worker_dead", f"{w['id']} missed heartbeats for {silent:.0f}s and is marked dead; "
                                         f"{affected} chunk copies on it are unavailable{wait}")
             wake()
 
@@ -242,6 +239,7 @@ async def _repair_pass() -> None:
     try:
         while True:  # keep repairing while returning workers are being checked
             async with _lock:
+                _wake.clear()  # this pass sees everything that was reported until now
                 await storage.refresh_counts()
                 await _repair()
             if not checks:
@@ -257,11 +255,18 @@ async def _repair_pass() -> None:
 
 async def _repair() -> dict:
     removed = await _remove_corrupt_copies()
-    rows = await db.scan(db.OFF_TARGET_SQL, (config.REPLICATION_FACTOR,))
-    under = [r for r in rows if r["avail"] < (config.REPLICATION_FACTOR if r["stripe"] is None else 1)]
-    over = [r["id"] for r in rows if r not in under]
+    rows = await db.scan(db.OFF_TARGET_SQL, (config.REPLICATION_FACTOR, json.dumps(sorted(_recently_dead()))))
+    under, over = [], []
+    for r in rows:
+        (under if r["avail"] < (config.REPLICATION_FACTOR if r["stripe"] is None else 1) else over).append(r)
     return {"corrupt_copies_removed": removed, "copies_created": await _re_replicate(under),
-            "extra_copies_removed": await _trim(over)}
+            "extra_copies_removed": await _trim([r["id"] for r in over])}
+
+
+def _recently_dead() -> set[str]:
+    """Workers that get a little more time to come back before their chunks are copied elsewhere."""
+    now = time.monotonic()
+    return {w for w, t in _dead_since.items() if now - t < config.REPAIR_DELAY}
 
 
 async def _remove_corrupt_copies() -> int:
@@ -294,125 +299,160 @@ def _good_blocks(stripe: list[dict]) -> int:
 
 
 async def _re_replicate(rows: list) -> int:
-    """Copy under-replicated chunks and compute the missing chunks of stripes. Returns how many were stored."""
-    global _degraded_since
-    rf = config.REPLICATION_FACTOR
-    needy = [r["id"] for r in rows if r["avail"] > 0]
-    broken = sorted({(r["object_id"], r["stripe"]) for r in rows if r["stripe"] is not None})
-    unavailable = sum(r["avail"] == 0 and r["stripe"] is None for r in rows)
-    now = time.time()
-    recently_dead = {w for w, t in _dead_since.items() if now - t < config.REPAIR_DELAY}
-    nodes = storage.nodes()
-    plans: list[tuple[dict, list[str]]] = []
-    waiting = no_target = seen = 0
-    for i in range(0, len(needy), config.REPAIR_BATCH):
-        if len(plans) >= config.REPAIR_BATCH:
-            break
-        for chunk in db.get_chunks(needy[i:i + config.REPAIR_BATCH]).values():
-            seen += 1
-            good = storage.available(chunk["replicas"])
-            if not good or len(good) >= rf or chunk["object_status"] not in ("complete", "uploading"):
-                continue  # changed since the scan
-            holders = {r["worker_id"] for r in chunk["replicas"]}
-            if holders & recently_dead:
-                waiting += 1
-                continue
-            targets = choose_workers(nodes.values(), storage.counts, chunk["seq"], rf - len(good), exclude=holders,
-                                     used_racks=[r["rack"] for r in good], min_free=config.MIN_FREE_BYTES)
-            if not targets:
-                no_target += 1
-                continue
-            for t in targets:
-                storage.counts[t] = storage.counts.get(t, 0) + 1
-            plans.append((chunk, targets))
+    """Copy under-replicated chunks and compute the missing chunks of stripes. Returns how many were stored.
 
-    rebuilds: list[tuple[str, int, dict[str, tuple[str, str]]]] = []  # object, stripe, {chunk: (checksum, target)}
-    for object_id, stripe in broken:
-        if len(plans) + len(rebuilds) >= config.REPAIR_BATCH:
+    rows can be hundreds of thousands long, so everything per chunk happens in batches, with the event
+    loop free in between. A row may be out of date by the time it is used; every chunk is looked at again.
+    """
+    global _degraded_since
+    lost_copies = sum(r["stripe"] is None and r["avail"] == 0 for r in rows)
+    waiting = [r for r in rows if r["resting"] and (r["stripe"] is not None or r["avail"] > 0)]
+    if not waiting or not _last_reported.get("waiting"):
+        _report_once("waiting", len(waiting), "repair_scheduled", f"{len(waiting)} chunk(s) lost a copy; repair starts in "
+                     f"{repair_wait_remaining():.0f}s unless the dead worker returns")
+    # A stripe that waits is left out, unless it misses several blocks: it may be unreadable, which is reported at once.
+    lost_blocks = Counter((r["object_id"], r["stripe"]) for r in rows if r["stripe"] is not None)
+    for r in waiting:
+        if lost_blocks.get((r["object_id"], r["stripe"])) == 1:
+            del lost_blocks[r["object_id"], r["stripe"]]
+    needy = [r["id"] for r in rows if r["stripe"] is None and r["avail"] > 0 and not r["resting"]]
+    broken = sorted(lost_blocks)
+    created = unavailable = no_target = 0
+    end, step = time.monotonic() + config.REPAIR_PASS, config.REPAIR_BATCH
+    batches = [(_plan_copies, needy[i:i + step]) for i in range(0, len(needy), step)]
+    batches += [(_plan_rebuilds, broken[i:i + step]) for i in range(0, len(broken), step)]
+    finished = True
+    for n, (plan, items) in enumerate(batches):
+        if n and (_wake.is_set() or time.monotonic() > end):  # something happened: start again with fresh facts
+            finished = False
             break
+        jobs, unreadable, homeless = await plan(items)
+        unavailable += unreadable
+        no_target += homeless
+        created += await _run(jobs)
+    if finished:  # otherwise these were not all counted
+        unavailable += lost_copies
+        _report_once("unavailable", unavailable, "replication_lost",
+                     f"{unavailable} chunk(s) cannot be read (their workers are down or the copies are corrupt); "
+                     f"objects containing them cannot be downloaded")
+        _report_once("no_target", no_target, "replication_degraded",
+                     f"{no_target} chunk(s) are missing a copy and no other alive worker can take one "
+                     f"({len(storage.nodes())} alive); redundancy is reduced until a worker returns")
+    if created:
+        wake()  # look again at once: there may be more, or this may have been the last
+    if not rows and _degraded_since is not None:
+        metrics.RECOVERY.observe(time.monotonic() - _degraded_since)
+        _degraded_since = None
+    return created
+
+
+async def _plan_copies(ids: list[str]) -> tuple[list, int, int]:
+    """(jobs, chunks that cannot be read, chunks no worker can take) for replicated chunks that miss copies."""
+    rf, nodes, recently_dead = config.REPLICATION_FACTOR, storage.nodes(), _recently_dead()
+    jobs, no_target = [], 0
+    for chunk in db.get_chunks(ids).values():
+        good = storage.available(chunk["replicas"])
+        holders = {r["worker_id"] for r in chunk["replicas"]}
+        if not good or len(good) >= rf or holders & recently_dead or chunk["object_status"] not in ("complete", "uploading"):
+            continue  # changed since the scan
+        targets = choose_workers(nodes.values(), storage.counts, chunk["seq"], rf - len(good), exclude=holders,
+                                 used_racks=[r["rack"] for r in good], min_free=config.MIN_FREE_BYTES)
+        if not targets:
+            no_target += 1
+            continue
+        for t in targets:
+            storage.counts[t] = storage.counts.get(t, 0) + 1
+        jobs.append(_copy(chunk, {t: nodes[t].url for t in targets}))
+    await asyncio.sleep(0)
+    return jobs, 0, no_target
+
+
+async def _plan_rebuilds(stripes: list[tuple[str, int]]) -> tuple[list, int, int]:
+    """The same for stripes that miss blocks."""
+    nodes, recently_dead = storage.nodes(), _recently_dead()
+    jobs, unreadable, no_target = [], 0, 0
+    for n, (object_id, stripe) in enumerate(stripes):
+        if n % 32 == 31:
+            await asyncio.sleep(0)
         blocks = db.stripe_chunks(object_id, stripe)
         lost = [c for c in blocks if not storage.available(c["replicas"])]
         if not lost or blocks[0]["object_status"] not in ("complete", "uploading"):
             continue
         if len(blocks) - len(lost) < blocks[0]["k"]:
-            unavailable += sum(not db.is_parity(c) for c in lost)
+            unreadable += sum(not db.is_parity(c) for c in lost)
             continue
         if any(r["worker_id"] in recently_dead for c in lost for r in c["replicas"]):
-            waiting += len(lost)
             continue
         good = [r for c in blocks for r in storage.available(c["replicas"])]
-        jobs = {}
+        homes: dict[str, tuple[str, str]] = {}  # chunk id: (checksum, worker)
         for c in lost:  # a corrupt copy is overwritten in place
             bad = next((r["worker_id"] for r in c["replicas"] if r["state"] == "corrupt" and r["worker_id"] in nodes), None)
             if bad:
-                jobs[c["id"]] = (c["checksum"], bad)
-        rest = [c for c in lost if c["id"] not in jobs]
+                homes[c["id"]] = (c["checksum"], bad)
+        rest = [c for c in lost if c["id"] not in homes]
         targets = choose_workers(nodes.values(), storage.counts, blocks[0]["seq"], len(rest),
-                                 exclude={r["worker_id"] for r in good} | {t for _, t in jobs.values()},
+                                 exclude={r["worker_id"] for r in good} | {t for _, t in homes.values()},
                                  used_racks=[r["rack"] for r in good], min_free=config.MIN_FREE_BYTES)
         no_target += len(rest) - len(targets)
         for c, t in zip(rest, targets):
             storage.counts[t] = storage.counts.get(t, 0) + 1
-            jobs[c["id"]] = (c["checksum"], t)
-        if jobs:
-            rebuilds.append((object_id, stripe, jobs))
+            homes[c["id"]] = (c["checksum"], t)
+        if homes:
+            jobs.append(_rebuild(object_id, stripe, homes, {t: nodes[t].url for _, t in homes.values()}))
+    return jobs, unreadable, no_target
 
-    if not waiting or "waiting" not in _last_reported or not _last_reported["waiting"]:
-        _report_once("waiting", waiting, "repair_scheduled", f"{waiting} chunk(s) lost a copy; repair starts in "
-                     f"{repair_wait_remaining():.0f}s unless the dead worker returns")
-    _report_once("unavailable", unavailable, "replication_lost",
-                 f"{unavailable} chunk(s) cannot be read (their workers are down or the copies are corrupt); "
-                 f"objects containing them cannot be downloaded")
-    _report_once("no_target", no_target, "replication_degraded",
-                 f"{no_target} chunk(s) are missing a copy and no other alive worker can take one "
-                 f"({len(nodes)} alive); redundancy is reduced until a worker returns")
 
+async def _run(jobs: list) -> int:
+    """Run a batch of _copy and _rebuild jobs, a few at a time, and log what they stored."""
     sem = asyncio.Semaphore(COPY_CONCURRENCY)
 
-    async def copy(chunk: dict, targets: list[str]) -> list[str]:
+    async def one(job) -> tuple[str, list[str]]:
         async with sem:
-            data, source = await storage.fetch_valid(chunk)
-            done = []
-            for t in targets if data is not None else ():
-                if await workers.put_chunk(nodes[t].url, chunk["id"], data, chunk["checksum"]):
-                    if db.upsert_replica(chunk["id"], t, "ok"):
-                        done.append(f"{_short(chunk['id'])} {source}->{t}")
-                    else:  # deleted while we copied
-                        await workers.delete_chunk(nodes[t].url, chunk["id"])
-            return done
+            return await job
 
-    async def rebuild(object_id: str, stripe: int, jobs: dict[str, tuple[str, str]]) -> list[str]:
-        async with sem:
-            blobs, _ = await storage.rebuild(object_id, stripe, set(jobs))
-            done = []
-            for cid, blob in blobs.items():
-                checksum, t = jobs[cid]
-                if await workers.put_chunk(nodes[t].url, cid, blob, checksum):
-                    if db.upsert_replica(cid, t, "ok"):
-                        done.append(f"{_short(cid)}->{t}")
-                    else:
-                        await workers.delete_chunk(nodes[t].url, cid)
-            return done
-
-    copies = [d for r in await asyncio.gather(*(copy(c, t) for c, t in plans)) for d in r]
-    computed = [d for r in await asyncio.gather(*(rebuild(*job) for job in rebuilds)) for d in r]
+    done = await asyncio.gather(*(one(j) for j in jobs))
+    copies = [d for kind, stored in done if kind == "copy" for d in stored]
+    computed = [d for kind, stored in done if kind == "rebuild" for d in stored]
     if copies:
         db.add_event("re_replicated", f"created {len(copies)} chunk copies to restore replication: {_some(copies)}")
     if computed:
         db.add_event("re_replicated", f"computed {len(computed)} lost chunks from the rest of their stripes: {_some(computed)}")
-    copies += computed
-    if copies:
-        wake()  # look again at once: there may be more, or this may have been the last
-    if not rows and _degraded_since is not None:
-        metrics.RECOVERY.observe(time.time() - _degraded_since)
-        _degraded_since = None
-    return len(copies)
+    return len(copies) + len(computed)
+
+
+async def _copy(chunk: dict, targets: dict[str, str]) -> tuple[str, list[str]]:
+    data, source = await storage.fetch_valid(chunk)
+    done = []
+    for t, url in targets.items() if data is not None else ():
+        if await _put(url, t, chunk["id"], data, chunk["checksum"]):
+            done.append(f"{_short(chunk['id'])} {source}->{t}")
+    return "copy", done
+
+
+async def _rebuild(object_id: str, stripe: int, homes: dict[str, tuple[str, str]], urls: dict[str, str]) -> tuple[str, list[str]]:
+    blobs, _ = await storage.rebuild(object_id, stripe, set(homes))
+    done = []
+    for cid, blob in blobs.items():
+        checksum, t = homes[cid]
+        if await _put(urls[t], t, cid, blob, checksum):
+            done.append(f"{_short(cid)}->{t}")
+    return "rebuild", done
+
+
+async def _put(url: str, worker: str, cid: str, blob: bytes, checksum: str) -> bool:
+    if not await workers.put_chunk(url, cid, blob, checksum):
+        return False
+    if db.upsert_replica(cid, worker, "ok"):
+        return True
+    await workers.delete_chunk(url, cid)  # the object was deleted while we copied
+    return False
 
 
 async def _trim(ids: list[str]) -> int:
     rf = config.REPLICATION_FACTOR
     removed = []
     for i in range(0, len(ids), config.REPAIR_BATCH):
+        await asyncio.sleep(0)
         for chunk in db.get_chunks(ids[i:i + config.REPAIR_BATCH]).values():
             good = storage.available(chunk["replicas"])
             if chunk["object_status"] not in ("complete", "uploading") or any(r["worker_id"] in _unverified for r in good):

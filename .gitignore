@@ -4,3 +4,8 @@ __pycache__/
 .venv/
 demo-data/*
 !demo-data/.gitkeep
+.sim/
+deploy/*.env
+deploy/certs/
+certs/
+backup*/

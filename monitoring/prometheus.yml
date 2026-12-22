@@ -1,0 +1,17 @@
+# Workers are discovered from the controller, so new machines appear by themselves.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+rule_files: [alerts.yml]
+scrape_configs:
+  - job_name: controller
+    static_configs:
+      - targets: ["controller:8000"]
+  - job_name: workers
+    http_sd_configs:
+      - url: http://controller:8000/metrics/targets
+        refresh_interval: 15s
+# With TLS or METRICS_TOKEN set, both jobs (and http_sd_configs) need:
+#   scheme: https
+#   tls_config: {ca_file: /etc/prometheus/ca.crt}
+#   authorization: {credentials: <METRICS_TOKEN>}

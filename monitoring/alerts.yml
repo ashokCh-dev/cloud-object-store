@@ -1,0 +1,34 @@
+groups:
+  - name: object-store
+    rules:
+      - alert: DataUnavailable
+        expr: sum(objstore_chunks{copies="0"}) > 0
+        labels: {severity: critical}
+        annotations: {summary: "{{ $value }} chunks have no available copy; some objects cannot be read"}
+      - alert: ControllerDown
+        expr: up{job="controller"} == 0
+        for: 15s
+        labels: {severity: critical}
+        annotations: {summary: "The controller does not answer: nothing can be stored or read"}
+      - alert: WorkerDown
+        expr: objstore_worker_up == 0
+        labels: {severity: warning}
+        annotations: {summary: "Worker {{ $labels.worker }} ({{ $labels.rack }}) is dead"}
+      - alert: RepairNotFinishing
+        expr: sum(objstore_chunks{copies="1"}) > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $value }} chunks have had only one copy for 10 minutes"}
+      - alert: CorruptionFound
+        expr: increase(objstore_events_total{type="corruption_detected"}[10m]) > 0
+        labels: {severity: warning}
+        annotations: {summary: "Corrupt chunk copies were found; check the disks"}
+      - alert: DiskNearlyFull
+        expr: objstore_worker_free_bytes < 5e9
+        for: 1m
+        labels: {severity: warning}
+        annotations: {summary: "Worker {{ $labels.worker }} has {{ $value | humanize1024 }}B left"}
+      - alert: Overloaded
+        expr: rate(objstore_transfers_rejected_total[1m]) > 0
+        labels: {severity: warning}
+        annotations: {summary: "Transfers are being turned away; raise MAX_TRANSFERS or slow the clients down"}

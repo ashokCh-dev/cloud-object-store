@@ -1,0 +1,34 @@
+# One worker machine. See docs/CLUSTER.md.
+#   docker compose -f deploy/worker.yml --env-file deploy/worker.env up -d --build
+name: ${PROJECT:-objstore-worker}
+services:
+  worker:
+    build: ../worker
+    image: object-store-worker
+    restart: unless-stopped
+    ports: ["${PORT:-9000}:9000"]
+    environment:
+      WORKER_ID: ${WORKER_ID:?set a WORKER_ID that no other worker has}
+      WORKER_URL: https://${ADDRESS:?set ADDRESS to the address the controller can reach this machine at}:${PORT:-9000}
+      CONTROLLER_URL: ${CONTROLLER_URL:?set CONTROLLER_URL, for example https://192.168.1.10:8800}
+      RACK: ${RACK:-${WORKER_ID}}             # machines sharing a power supply or switch should share a label
+      CAPACITY_BYTES: ${CAPACITY_BYTES:-0}    # 0 = the whole disk
+      HEARTBEAT_INTERVAL: ${HEARTBEAT_INTERVAL:-3}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?set INTERNAL_TOKEN, the same on every machine}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      TLS_CERT: /certs/worker.crt
+      TLS_KEY: /certs/worker.key
+      TLS_CA: /certs/ca.crt
+    volumes:
+      - ${DATA_DIR:-data}:/data
+      - ${CERT_DIR:?set CERT_DIR to the folder with WORKER_ID.crt, WORKER_ID.key and ca.crt}/${WORKER_ID}.crt:/certs/worker.crt:ro
+      - ${CERT_DIR}/${WORKER_ID}.key:/certs/worker.key:ro
+      - ${CERT_DIR}/ca.crt:/certs/ca.crt:ro
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.healthcheck"]
+      interval: 10s
+      timeout: 4s
+      retries: 3
+      start_period: 10s
+volumes:
+  data:

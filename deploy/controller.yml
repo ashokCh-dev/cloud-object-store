@@ -1,0 +1,35 @@
+# The controller machine. See docs/CLUSTER.md.
+#   docker compose -f deploy/controller.yml --env-file deploy/controller.env up -d --build
+name: ${PROJECT:-objstore-controller}
+services:
+  controller:
+    build: ../controller
+    image: object-store-controller
+    restart: unless-stopped
+    ports: ["${PORT:-8800}:8000"]
+    environment:
+      REPLICATION_FACTOR: ${REPLICATION_FACTOR:-2}
+      WORKER_TIMEOUT: ${WORKER_TIMEOUT:-15}
+      REPAIR_DELAY: ${REPAIR_DELAY:-300}      # a machine that only reboots should not trigger copying
+      SCRUB_INTERVAL: ${SCRUB_INTERVAL:-86400}
+      MAX_TRANSFERS: ${MAX_TRANSFERS:-64}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?set INTERNAL_TOKEN, the same on every machine (openssl rand -hex 32)}
+      AUTH_USERS: ${AUTH_USERS:?set AUTH_USERS=name:password:role,...}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      MASTER_KEY: ${MASTER_KEY:-}
+      TLS_CERT: /certs/controller.crt
+      TLS_KEY: /certs/controller.key
+      TLS_CA: /certs/ca.crt
+    volumes:
+      - data:/data
+      - ${CERT_DIR:?set CERT_DIR to the folder with controller.crt, controller.key and ca.crt}/controller.crt:/certs/controller.crt:ro
+      - ${CERT_DIR}/controller.key:/certs/controller.key:ro
+      - ${CERT_DIR}/ca.crt:/certs/ca.crt:ro
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.healthcheck"]
+      interval: 10s
+      timeout: 4s
+      retries: 3
+      start_period: 10s
+volumes:
+  data:

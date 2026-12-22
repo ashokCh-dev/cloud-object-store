@@ -275,7 +275,12 @@ async def _remove_corrupt_copies() -> int:
             # A chunk of a stripe is computed again from the others, which replaces the corrupt copy.
             if r["stripe"] is None or _good_blocks(db.stripe_chunks(r["object_id"], r["stripe"])) < r["k"]:
                 stuck.add(r["chunk_id"])
-        elif await workers.delete_chunk(r["worker_url"], r["chunk_id"]):
+            continue
+        # Recorded as good is not enough to destroy something: read a good copy first.
+        chunk = db.get_chunks([r["chunk_id"]]).get(r["chunk_id"])
+        if chunk is None or (await storage.fetch_valid(chunk))[0] is None:
+            continue
+        if await workers.delete_chunk(r["worker_url"], r["chunk_id"]):
             db.delete_replica(r["chunk_id"], r["worker_id"])
             db.add_event("corrupt_copy_removed", f"deleted corrupt copy of chunk {r['chunk_id']} on {r['worker_id']}")
             removed += 1

@@ -290,6 +290,7 @@ def alive_workers() -> list[sqlite3.Row]:
 
 def mark_worker_dead(worker_id: str, cutoff: float) -> bool:
     """Mark an alive worker dead if its last heartbeat is older than cutoff. True if it changed."""
+    _bad_news()
     return execute("UPDATE workers SET status = 'dead' WHERE id = ? AND status = 'alive' AND last_heartbeat < ?",
                    (worker_id, cutoff)) == 1
 
@@ -583,7 +584,14 @@ def upsert_replica(chunk_id: str, worker_id: str, state: str) -> bool:
         return False
 
 
+def _bad_news() -> None:
+    """Something broke: the next status request must not get an answer from before that."""
+    global _summary
+    _summary = (0.0, _summary[1])
+
+
 def mark_replica_corrupt(chunk_id: str, worker_id: str) -> None:
+    _bad_news()
     execute("UPDATE replicas SET state = 'corrupt' WHERE chunk_id = ? AND worker_id = ?", (chunk_id, worker_id))
 
 
@@ -621,6 +629,7 @@ def summary(max_age: float = 0.0) -> dict:
     global _summary
     if time.time() - _summary[0] <= max_age:
         return _summary[1]
+    started = time.time()
     totals = scan_sync("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b FROM objects WHERE status = 'complete'")[0]
     # can_lose: how many more workers a chunk survives. -1 = it cannot be read now.
     chunks = {"healthy": 0, "under_replicated": 0, "unavailable": 0, "over_replicated": 0}
@@ -647,7 +656,7 @@ def summary(max_age: float = 0.0) -> dict:
             "SELECT worker_id, COUNT(*) AS n FROM replicas WHERE state = 'ok' GROUP BY worker_id")},
         "workers": [dict(w) for w in list_workers()],
     }
-    _summary = (time.time(), s)
+    _summary = (started, s)
     return s
 
 

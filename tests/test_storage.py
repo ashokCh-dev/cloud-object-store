@@ -246,6 +246,19 @@ def test_corruption_is_never_returned_and_is_repaired(fleet):
     asyncio.run(run())
 
 
+def test_a_corrupt_copy_is_only_destroyed_after_checking_the_other_one(fleet):
+    """Regression: with both copies damaged but only one noticed, the first was deleted."""
+    async def run():
+        obj = await put(b"v" * 500)
+        chunk = _db.object_chunks(obj["id"])[0]
+        for r in chunk["replicas"]:
+            fleet.disks[r["worker_id"]][chunk["id"]] = b"garbage"
+        _db.mark_replica_corrupt(chunk["id"], chunk["replicas"][0]["worker_id"])
+        await maintenance._repair()
+        assert fleet.files() == 2 and _db.summary()["corrupt"] == 2
+    asyncio.run(run())
+
+
 def test_parts_can_be_replaced_reordered_and_left_out(fleet):
     async def run():
         up = _db.get_object(storage.begin_upload("big", "t", {}, "ashok"))

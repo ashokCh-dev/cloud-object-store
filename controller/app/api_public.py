@@ -1,5 +1,6 @@
 """Client-facing REST API: upload, download, metadata, delete, list."""
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -10,11 +11,12 @@ from fastapi import APIRouter, Depends, File, Form, Header, Query, Request, Resp
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from . import config, db, maintenance, storage
+from . import config, crypto, db, maintenance, storage
 from .auth import current_user
 from .errors import api_error
 from .security import Principal
 
+log = logging.getLogger("controller.api")
 router = APIRouter(prefix="/api/v1/objects", tags=["objects"])
 
 MAX_META_KEYS = 100
@@ -129,6 +131,10 @@ class ObjectStream(StreamingResponse):
     async def __call__(self, scope, receive, send) -> None:
         try:
             await super().__call__(scope, receive, send)
+        except* (storage.ChunkUnavailable, crypto.DecryptionError) as e:
+            # The status line is long gone. Returning without finishing the body makes the server cut the
+            # connection, which is how the client learns that the data is incomplete.
+            log.warning("download of %s aborted: %s", self.download.object_id, e.exceptions[0])
         finally:
             await self.download.close()
 

@@ -20,7 +20,7 @@ ADMIN = (os.environ.get("E2E_ADMIN_USER", "admin"), os.environ.get("E2E_ADMIN_PA
 INTERNAL = {"X-Internal-Token": os.environ.get("INTERNAL_TOKEN", "change-me-internal-secret")}
 
 try:
-    httpx.get(f"{BASE}/health", timeout=2).raise_for_status()
+    FOLLOWER = httpx.get(f"{BASE}/health", timeout=2).raise_for_status().json().get("leads") is False  # it relays to the leader
 except Exception:  # noqa: BLE001
     pytest.skip(f"controller not reachable at {BASE}; start the stack first", allow_module_level=True)
 

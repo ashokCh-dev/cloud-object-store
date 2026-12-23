@@ -7,6 +7,7 @@ A distributed object store, like a small S3. Files are split into 1 MB chunks, e
 - **Two kinds of redundancy:** full copies, or 3+2 erasure coding that survives two lost workers with less disk. Objects move between them by themselves, depending on how often they are read
 - **S3-compatible API:** works with `boto3`, presigned URLs and multipart uploads. There is also a simpler native API
 - **Self-repair:** heartbeats, scrubbing, re-replication, and strict rules about when a copy may be deleted
+- **No single point of failure:** optionally three controllers that agree through Raft. If the leading one dies, another takes over in about 5 seconds and no confirmed upload is lost
 - **Encryption** at rest for every object, and TLS between machines
 - **Resumable** uploads and downloads, and range requests
 - **Several users** with their own objects, OAuth2 tokens, and S3 keys
@@ -67,6 +68,18 @@ osc download <id> -o copy.bin        # still correct; the damaged copy is replac
 ```
 
 Watch it in the console, or with `osc events`.
+
+## Three controllers
+
+With one controller, nothing works while it is down. This starts three on ports 8810, 8811 and 8812; clients may use any of them:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.ha.yml up -d --build --wait
+.venv/bin/python scripts/failover_test.py       # breaks the leader in five ways while clients write, then checks everything
+docker kill object-store-ha-controller-1        # or do it yourself, and watch http://localhost:8811/
+```
+
+The controllers agree on every change with Raft, and workers refuse orders from a leader that has been replaced. [How it works and how it is tested](docs/REPLICATED_CONTROLLER.md).
 
 ## S3 tools
 
@@ -132,13 +145,14 @@ Set these in the environment or in a `.env` file.
 | `MAX_TRANSFERS` | 64 | Uploads and downloads at the same time |
 | `AUTH_USERS` | demo accounts | `name:password:role,...` |
 | `MASTER_KEY`, `JWT_SECRET` | generated | Kept on the controller's volume if not set |
+| `CONTROLLERS`, `CONTROLLER_ID` | empty | All controllers, `c1=http://host:8000,c2=...`, and which one this is |
 | `INTERNAL_TOKEN` | demo value | Shared by the controller and the workers |
 
 **For anything but a demo,** set your own `AUTH_USERS` and `INTERNAL_TOKEN`, and back up the controller with `scripts/backup.sh`. Without its key, the stored data cannot be read.
 
 ## Several machines
 
-`deploy/` has one Compose file for the controller machine and one for each worker machine, with TLS. See [docs/CLUSTER.md](docs/CLUSTER.md). `scripts/cluster_sim.sh` tries this out on one computer. It has not yet been run on real separate machines.
+`deploy/` has one Compose file for the controller machine and one for each worker machine, with TLS. See [docs/CLUSTER.md](docs/CLUSTER.md). `scripts/cluster_sim.sh` tries this out on one computer. It has not yet been run on real separate machines. [docs/TWO_MACHINES.md](docs/TWO_MACHINES.md) has the steps for trying it on two.
 
 ## Tests
 
@@ -147,6 +161,7 @@ python3 -m venv .venv && .venv/bin/pip install -r controller/requirements.txt -r
 .venv/bin/python -m pytest -m "not e2e"      # seconds, no Docker
 .venv/bin/python -m pytest                   # everything; needs the running stack, about 2 minutes
 scripts/cluster_sim.sh                       # separate machines, simulated
+.venv/bin/python scripts/failover_test.py    # three controllers, see above
 ```
 
 ## Documents
@@ -154,6 +169,7 @@ scripts/cluster_sim.sh                       # separate machines, simulated
 - [docs/DESIGN.md](docs/DESIGN.md): how it works, why, and its limits
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): speed, cost of failures, and a study of the automatic storage class
 - [docs/CLUSTER.md](docs/CLUSTER.md): running it on several machines
-- [docs/REPLICATED_CONTROLLER.md](docs/REPLICATED_CONTROLLER.md): design for removing the single point of failure
+- [docs/TWO_MACHINES.md](docs/TWO_MACHINES.md): a test on two computers, step by step
+- [docs/REPLICATED_CONTROLLER.md](docs/REPLICATED_CONTROLLER.md): three controllers instead of one: options, design, tests, limits
 
 The first version of this project was made for a Cloud Computing course. It is on the `main` branch.

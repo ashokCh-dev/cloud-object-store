@@ -9,3 +9,5 @@ deploy/*.env
 deploy/certs/
 certs/
 backup*/
+.two/
+two.tar.gz

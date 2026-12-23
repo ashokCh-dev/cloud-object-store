@@ -2,7 +2,7 @@
 
 from fastapi import APIRouter, Depends, Query
 
-from . import config, db, maintenance
+from . import config, db, ha, maintenance
 from .auth import require_admin
 from .errors import api_error
 
@@ -43,6 +43,7 @@ def cluster_status() -> dict:
         "storage_classes": s["classes"],
         "erasure_code": f"{config.EC_DATA}+{config.EC_PARITY}" if config.EC_DATA else None,
         "tiering": config.TIERING,
+        "controllers": ha.describe(),
         "chunks": {"total": sum(chunks.values()), **chunks},
         "chunks_by_workers_they_can_lose": {str(n): s["can_lose"][n] for n in sorted(s["can_lose"]) if n >= 0},
         "corrupt_replicas": s["corrupt"],

@@ -35,8 +35,9 @@ class _Cluster:
 
     def collect(self):
         from . import db
-        if not db.ready():
-            return
+        from . import ha
+        if not db.ready() or ha.ENABLED and not ha.ready:
+            return  # only the leader reports, or every number would be counted several times
         s = db.summary()
         yield GaugeMetricFamily("objstore_objects", "Complete objects", value=s["objects"])
         yield GaugeMetricFamily("objstore_logical_bytes", "Size of all complete objects", value=s["bytes"])

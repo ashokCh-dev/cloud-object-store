@@ -2,13 +2,12 @@
 import asyncio
 import hashlib
 import logging
-import ssl
 from dataclasses import dataclass
 from typing import Literal
 
 import httpx
 
-from . import config
+from . import config, ha, tls
 
 log = logging.getLogger("controller.workers")
 
@@ -25,7 +24,7 @@ async def start() -> None:
         headers={"X-Internal-Token": config.INTERNAL_TOKEN} if config.INTERNAL_TOKEN else None,
         timeout=httpx.Timeout(10.0, connect=2.0, pool=None),
         limits=httpx.Limits(max_connections=None, max_keepalive_connections=config.MAX_WORKER_CALLS),
-        verify=ssl.create_default_context(cafile=config.TLS_CA) if config.TLS_CA else True,
+        verify=tls.context(),
         trust_env=False,  # never send chunks through a proxy
     )
 
@@ -47,9 +46,18 @@ class ChunkFetch:
 async def _call(method: str, url: str, **kw) -> httpx.Response | None:
     """One request. None if there was no answer; the error is logged."""
     worker = _worker_slots.setdefault(url.split("/internal/")[0], asyncio.Semaphore(config.MAX_CALLS_PER_WORKER))
+    if ha.ENABLED:
+        # Nothing is destroyed because of a change that another controller might not know about.
+        if method in ("DELETE", "POST") and not await ha.confirmed():
+            log.warning("%s %s was not sent: the other controllers have not confirmed the change behind it", method, url)
+            return None
+        kw["headers"] = {**kw.get("headers", {}), "X-Controller-Term": str(ha.term())}
     try:
         async with worker, _slots:
-            return await _client.request(method, url, **kw)
+            r = await _client.request(method, url, **kw)
+        if ha.ENABLED and r.status_code == 412:
+            ha.outranked(int(r.headers.get("x-controller-term") or 0))
+        return r
     except httpx.HTTPError as e:
         log.warning("%s %s failed: %r", method, url, e)
         return None

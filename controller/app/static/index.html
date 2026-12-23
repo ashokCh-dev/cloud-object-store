@@ -408,13 +408,17 @@ function changed(key, data) {
   return true;
 }
 
-async function api(path, opts = {}) {
+async function api(path, opts = {}, tries = 8) {
   const r = await fetch(API + path, { ...opts, headers: { ...(opts.headers || {}), ...authHeader() } });
   if (r.status === 401 && auth.enabled) { signOut("Your session has expired. Please sign in again."); const e = new Error("Not signed in"); e.status = 401; throw e; }
   if (r.status === 204) return null;
   const text = await r.text();
   let body;
   try { body = text ? JSON.parse(text) : null; } catch { body = { message: text }; }
+  if (r.status === 503 && body && body.error === "no_leader" && tries > 1) {  // nothing happened yet; a new leader is being elected
+    await new Promise((done) => setTimeout(done, 1000));
+    return api(path, opts, tries - 1);
+  }
   if (!r.ok) {
     const e = new Error((body && body.message) || r.statusText);
     e.status = r.status;
@@ -435,6 +439,8 @@ function toast(msg, isErr = false) {
 function renderStatus(s) {
   state.workers = s.workers.map((w) => w.id).sort();
   $("topology").textContent = `${s.workers_alive} of ${s.workers_total} workers alive, in ${new Set(s.workers.map((w) => w.rack || w.id)).size} racks · ${s.replication_factor} copies${s.erasure_code ? ` or ${s.erasure_code} erasure coding` : ""}`;
+  const ctl = s.controllers, down = ctl.filter((x) => !x.alive).map((x) => x.id);
+  if (ctl.length) $("topology").textContent += ` · ${ctl.length - down.length} of ${ctl.length} controllers alive, ${ctl.find((x) => x.role === "leader").id} leads`;
 
   const c = s.chunks;
   const h = $("health");
@@ -450,6 +456,7 @@ function renderStatus(s) {
       (s.repair_starts_in_seconds > 0 ? ` Repair starts in ${Math.ceil(s.repair_starts_in_seconds)} s unless the worker returns.` : " Repairing now."));
   }
   if (s.workers_alive < s.replication_factor) msgs.push(`Only ${s.workers_alive} worker(s) alive: uploads are rejected with 503.`);
+  if (down.length) msgs.push(`Controller ${down.join(", ")} does not answer. The others carry on` + (2 * (ctl.length - down.length - 1) > ctl.length ? "." : ", but losing another one stops the service."));
   b.className = "banner admin-only" + (msgs.length ? " show " + (c.unavailable > 0 ? "bad" : "warn") : "");
   b.textContent = msgs.join(" ");
 

@@ -19,6 +19,10 @@ DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "meta.db")
 PORT = _int("PORT", 8000)
 
+# ---- Several controllers (see ha.py). Empty = one controller ----
+CONTROLLER_ID = os.environ.get("CONTROLLER_ID", "")
+CONTROLLERS = dict(c.strip().split("=", 1) for c in os.environ.get("CONTROLLERS", "").split(",") if c.strip())  # "c1=http://host:8000,c2=..."
+
 CHUNK_SIZE = _int("CHUNK_SIZE", 1024 * 1024)
 REPLICATION_FACTOR = _int("REPLICATION_FACTOR", 2)
 

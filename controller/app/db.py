@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from . import config, metrics
+from .journal import Journal
 from .chunking import seq_of
 
 SCHEMA = """
@@ -139,6 +140,7 @@ CREATE TABLE IF NOT EXISTS events (
 """
 
 _conn: sqlite3.Connection | None = None
+journal: Journal | None = None  # set when there are several controllers: every change goes through it
 _path = ""
 _lock = threading.RLock()
 
@@ -155,10 +157,27 @@ def iso_from_unix(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="milliseconds")
 
 
+class OtherCluster(Exception):
+    """Another controller's database belongs to a different cluster than this one's."""
+
+
 def init(path: str | None = None) -> None:
-    global _conn, _path, _opened
-    _opened = time.monotonic()
+    open_(path)
+    bootstrap()
+
+
+def bootstrap() -> None:
+    """What a database needs before its first use. With several controllers, only the leader does this."""
+    global _opened
+    _opened = time.monotonic()  # the workers get a full timeout to report to this controller
+    execute("INSERT OR IGNORE INTO settings VALUES ('cluster_id', ?)", (str(uuid.uuid4()),))
+
+
+def open_(path: str | None = None, shared: bool = False) -> None:
+    global _conn, _path, journal
     _heard.clear()
+    _reported.clear()
+    _saved.clear()
     _path = path or config.DB_PATH
     os.makedirs(os.path.dirname(_path) or ".", exist_ok=True)
     _conn = sqlite3.connect(_path, check_same_thread=False, isolation_level=None)
@@ -167,7 +186,43 @@ def init(path: str | None = None) -> None:
     _conn.execute("PRAGMA foreign_keys=ON")
     _conn.execute("PRAGMA synchronous=FULL")  # an upload that was confirmed must survive a power cut
     _conn.executescript(SCHEMA)
-    _conn.execute("INSERT OR IGNORE INTO settings VALUES ('cluster_id', ?)", (str(uuid.uuid4()),))
+    journal = Journal(_conn, _lock) if shared else None
+    if journal and journal.last[0] == 0 and query_one("SELECT 1 FROM settings"):
+        journal.adopt()
+
+
+def copy_to(path: str) -> None:
+    """A consistent copy of the database while it is in use."""
+    src, dst = sqlite3.connect(_path), sqlite3.connect(path)
+    try:
+        src.backup(dst)
+    finally:
+        src.close()
+        dst.close()
+
+
+def replace_with(path: str) -> None:
+    """Take over another controller's database."""
+    global _conn
+    other = sqlite3.connect(path)
+    try:
+        theirs = other.execute("SELECT value FROM settings WHERE key = 'cluster_id'").fetchone()
+    finally:
+        other.close()
+    ours = query_one("SELECT value FROM settings WHERE key = 'cluster_id'")
+    if ours and theirs and ours["value"] != theirs[0]:
+        raise OtherCluster(f"this controller's database belongs to cluster {ours['value']}, the leader's to {theirs[0]}. "
+                           "Nothing was replaced. Erase this controller's data if it is really meant to join")
+    with _lock:
+        _conn.close()
+        for end in ("-wal", "-shm"):
+            if os.path.exists(_path + end):
+                os.remove(_path + end)
+        os.replace(path, _path)
+        keep = journal
+        open_(_path)
+        keep.reopen(_conn)
+        globals()["journal"] = keep
 
 
 def ready() -> bool:
@@ -175,7 +230,8 @@ def ready() -> bool:
 
 
 def close() -> None:
-    global _conn
+    global _conn, journal
+    journal = None
     if _conn is not None:
         _conn.close()
         _conn = None
@@ -184,6 +240,10 @@ def close() -> None:
 @contextmanager
 def tx():
     """Run several statements as one transaction."""
+    if journal is not None:
+        with journal.write() as c:
+            yield c
+        return
     with _lock:
         _conn.execute("BEGIN IMMEDIATE")
         try:
@@ -194,17 +254,29 @@ def tx():
         _conn.execute("COMMIT")
 
 
+def _changes(sql: str) -> bool:
+    return journal is not None and sql.lstrip()[:6].upper() not in ("SELECT", "PRAGMA")
+
+
 def query(sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+    if _changes(sql):
+        with tx() as c:
+            return c.execute(sql, params).fetchall()
     with _lock:
         return _conn.execute(sql, params).fetchall()
 
 
 def query_one(sql: str, params: tuple = ()) -> sqlite3.Row | None:
+    if _changes(sql):
+        return next(iter(query(sql, params)), None)
     with _lock:
         return _conn.execute(sql, params).fetchone()
 
 
 def execute(sql: str, params: tuple = ()) -> int:
+    if _changes(sql):
+        with tx() as c:
+            return c.execute(sql, params).rowcount
     with _lock:
         return _conn.execute(sql, params).rowcount
 
@@ -251,6 +323,15 @@ def expire() -> None:
 # synchronisation, a computer that slept), and a jump must not look like silence.
 _heard: dict[str, float] = {}
 _opened = time.monotonic()
+# What the last heartbeat of each worker said. Written to the database only once a minute, because
+# every change costs a disk write, or a round trip to the other controllers.
+_reported: dict[str, dict] = {}
+_saved: dict[str, float] = {}
+SAVE_REPORTS = 60.0
+
+
+def _fresh(rows) -> list[dict]:
+    return [dict(w) | _reported.get(w["id"], {}) for w in rows]
 
 
 def silence(worker_id: str) -> float:
@@ -277,30 +358,37 @@ def upsert_worker(worker_id: str, url: str, rack: str = "", capacity: int | None
             " registered_at = excluded.registered_at, capacity = excluded.capacity, disk_free = excluded.disk_free",
             (worker_id, url, rack, now, now_iso(), capacity, disk_free),
         )
-        _heard[worker_id] = time.monotonic()
+        _heard[worker_id] = _saved[worker_id] = time.monotonic()
+        _reported.pop(worker_id, None)
         return row["status"] if row else None
 
 
 def record_heartbeat(worker_id: str, chunk_count: int | None, disk_free: int | None, capacity: int | None) -> bool:
     """Returns False if the worker is unknown or dead."""
-    _heard[worker_id] = time.monotonic()
-    return execute(
-        "UPDATE workers SET last_heartbeat = ?, reported_chunks = ?, disk_free = ?, capacity = ?"
-        " WHERE id = ? AND status = 'alive'",
-        (time.time(), chunk_count, disk_free, capacity, worker_id),
-    ) == 1
+    w = query_one("SELECT status FROM workers WHERE id = ?", (worker_id,))
+    if w is None or w["status"] != "alive":
+        return False
+    now = _heard[worker_id] = time.monotonic()
+    report = {"last_heartbeat": time.time(), "reported_chunks": chunk_count, "disk_free": disk_free, "capacity": capacity}
+    first = worker_id not in _reported
+    _reported[worker_id] = report
+    if first or now - _saved.get(worker_id, -1e9) > SAVE_REPORTS:
+        _saved[worker_id] = now
+        execute("UPDATE workers SET last_heartbeat = ?, reported_chunks = ?, disk_free = ?, capacity = ? WHERE id = ?",
+                (*report.values(), worker_id))
+    return True
 
 
 def get_worker(worker_id: str) -> sqlite3.Row | None:
     return query_one("SELECT * FROM workers WHERE id = ?", (worker_id,))
 
 
-def list_workers() -> list[sqlite3.Row]:
-    return query("SELECT * FROM workers ORDER BY id")
+def list_workers() -> list[dict]:
+    return _fresh(query("SELECT * FROM workers ORDER BY id"))
 
 
-def alive_workers() -> list[sqlite3.Row]:
-    return query("SELECT * FROM workers WHERE status = 'alive' ORDER BY id")
+def alive_workers() -> list[dict]:
+    return _fresh(query("SELECT * FROM workers WHERE status = 'alive' ORDER BY id"))
 
 
 def mark_worker_dead(worker_id: str) -> bool:
@@ -687,7 +775,7 @@ def _count(scan) -> dict:
         "corrupt": scan("SELECT COUNT(*) AS n FROM replicas WHERE state = 'corrupt'")[0]["n"],
         "copies": {r["worker_id"]: r["n"] for r in scan(
             "SELECT worker_id, COUNT(*) AS n FROM replicas WHERE state = 'ok' GROUP BY worker_id")},
-        "workers": [dict(w) for w in scan("SELECT * FROM workers ORDER BY id")],
+        "workers": _fresh(scan("SELECT * FROM workers ORDER BY id")),
     }
 
 

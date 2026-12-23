@@ -1,0 +1,43 @@
+# Three controllers instead of one: the cluster keeps working when any one of them fails.
+#   docker compose -f docker-compose.yml -f docker-compose.ha.yml up -d --build
+# Clients may use any of the ports 8810, 8811 and 8812.
+name: object-store-ha
+
+x-controller-env: &controller-env
+  CONTROLLERS: c1=http://controller:8000,c2=http://controller2:8000,c3=http://controller3:8000
+  # Shared by all controllers. Set your own for anything but a demo (openssl rand -base64 32).
+  MASTER_KEY: ${MASTER_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=}
+  JWT_SECRET: ${JWT_SECRET:-change-me-the-same-on-every-controller}
+
+x-urls: &urls
+  CONTROLLER_URL: http://controller:8000,http://controller2:8000,http://controller3:8000
+
+services:
+  controller:
+    restart: unless-stopped
+    ports: !override ["${PORT:-8810}:8000"]
+    environment: {<<: *controller-env, CONTROLLER_ID: c1}
+  controller2:
+    extends: {file: docker-compose.yml, service: controller}
+    restart: unless-stopped
+    ports: !override ["${PORT2:-8811}:8000"]
+    environment: {<<: *controller-env, CONTROLLER_ID: c2}
+    volumes: !override ["controller2-data:/data"]
+  controller3:
+    extends: {file: docker-compose.yml, service: controller}
+    restart: unless-stopped
+    ports: !override ["${PORT3:-8812}:8000"]
+    environment: {<<: *controller-env, CONTROLLER_ID: c3}
+    volumes: !override ["controller3-data:/data"]
+
+  worker1: {environment: *urls}
+  worker2: {environment: *urls}
+  worker3: {environment: *urls}
+  worker4: {environment: *urls}
+  worker5: {environment: *urls}
+  worker6: {environment: *urls}
+  client: {environment: *urls}
+
+volumes:
+  controller2-data:
+  controller3-data:

@@ -1,10 +1,17 @@
-"""Internal API served by the controller (spec §6): worker registration and heartbeat."""
+"""Internal API served by the controller: workers register and send heartbeats, other controllers exchange changes."""
+import asyncio
 import logging
+import os
+import time
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from . import config, db, maintenance
+from starlette.background import BackgroundTask
+from starlette.requests import ClientDisconnect
+
+from . import config, db, ha, maintenance
 from .auth import require_internal
 from .errors import api_error
 
@@ -63,3 +70,29 @@ def heartbeat(body: HeartbeatIn) -> dict:
     if not db.record_heartbeat(body.worker_id, body.chunk_count, body.disk_free, body.capacity):
         raise api_error(404, "worker_not_registered", f"{body.worker_id} is not registered as alive; register again")
     return {"worker_id": body.worker_id, "status": "alive"}
+
+
+# ---- Between controllers ----
+
+raft_router = APIRouter(prefix="/internal/raft", dependencies=[Depends(require_internal)], include_in_schema=False)
+
+
+@raft_router.post("/message")
+async def message(request: Request) -> JSONResponse:
+    if ha.raft is None:
+        raise api_error(503, "not_ready", "this controller is starting, or it is the only one")
+    try:
+        m = await request.json()
+    except ClientDisconnect:  # the other controller stopped in the middle
+        raise api_error(400, "incomplete", "the message is not complete")
+    return JSONResponse(ha.receive(m))
+
+
+@raft_router.get("/copy")
+async def copy(term: int) -> FileResponse:
+    """The leader's whole database, for a controller that missed too much."""
+    if ha.raft is None or ha.raft.role != "leader" or ha.raft.term != term:
+        raise api_error(409, "not_leader", "ask the leader of the current term")
+    path = f"{config.DB_PATH}.copy-{time.time_ns()}"
+    await asyncio.to_thread(db.copy_to, path)
+    return FileResponse(path, background=BackgroundTask(os.remove, path))

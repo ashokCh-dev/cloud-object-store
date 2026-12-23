@@ -1,0 +1,23 @@
+{
+ "rounds": 1,
+ "clients": 8,
+ "confirmed": 2325,
+ "outages": {
+  "killed": [
+   4.43355687499934
+  ],
+  "frozen": [
+   7.486975340001663
+  ],
+  "cut off": [
+   4.309712457001297
+  ],
+  "killed with a worker": [
+   4.608455906000017
+  ],
+  "disk lost": [
+   0.08184096500190208
+  ]
+ },
+ "problems": []
+}

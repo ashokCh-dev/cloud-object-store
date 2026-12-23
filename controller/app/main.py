@@ -7,7 +7,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 
-from . import api_cluster, api_internal, api_public, api_uploads, auth, config, crypto, db, errors, maintenance, metrics, s3, workers
+from . import api_cluster, api_internal, api_public, api_uploads, auth, config, crypto, db, errors, ha, maintenance, metrics, s3, workers
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -16,7 +16,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 # Heartbeats, healthchecks and the web console's read-only polling arrive every few seconds;
 # keep them out of the access log (failed requests are still logged).
 _QUIET = re.compile(
-    r'"(POST /internal/workers/heartbeat|GET /health|GET /metrics\S*'
+    r'"(POST /internal/workers/heartbeat|POST /internal/raft/message|GET /health|GET /metrics\S*'
     r'|GET /api/v1/cluster/(status|events)\S*|GET /api/v1/objects(\?\S*)?|GET /api/v1/objects/[^/ ]+/metadata) HTTP/[\d.]+" 200'
 )
 logging.getLogger("uvicorn.access").addFilter(lambda r: not _QUIET.search(r.getMessage()))
@@ -24,13 +24,18 @@ logging.getLogger("uvicorn.access").addFilter(lambda r: not _QUIET.search(r.getM
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    db.init()
+    async def lead():
+        db.bootstrap()
+        auth.init()
+        await maintenance.start()
+
+    db.open_(shared=ha.ENABLED)
     crypto.init()
-    auth.init()
     await workers.start()
-    await maintenance.start()
+    await (ha.start(lead) if ha.ENABLED else lead())
     yield
     await maintenance.stop()
+    await ha.stop()
     await workers.stop()
     db.close()
 
@@ -68,8 +73,10 @@ app.include_router(api_uploads.router)
 app.include_router(api_cluster.router)
 app.include_router(metrics.router)
 app.include_router(api_internal.router)
+app.include_router(api_internal.raft_router)
 app.add_middleware(s3.Dispatch)  # requests with an AWS signature go to the S3 API
 app.add_middleware(metrics.Middleware)
+app.add_middleware(ha.Gate)
 app.add_middleware(CloseIfBodyNotSent)  # outermost: also covers S3 responses
 
 
@@ -84,6 +91,7 @@ def health() -> dict:
     return {
         "status": "ok",
         "role": "controller",
+        **({"leads": ha.ready, "leader": ha.raft and ha.raft.leader, "term": ha.term()} if ha.ENABLED else {}),
         "chunk_size": config.CHUNK_SIZE,
         "replication_factor": config.REPLICATION_FACTOR,
         "auth_enabled": config.AUTH_ENABLED,

@@ -20,6 +20,9 @@ services:
       AUTH_USERS: ${AUTH_USERS:?set AUTH_USERS=name:password:role,...}
       METRICS_TOKEN: ${METRICS_TOKEN:-}
       MASTER_KEY: ${MASTER_KEY:-}
+      JWT_SECRET: ${JWT_SECRET:-}
+      CONTROLLER_ID: ${CONTROLLER_ID:-}       # these two only with several controllers, see docs/CLUSTER.md
+      CONTROLLERS: ${CONTROLLERS:-}
       TLS_CERT: /certs/controller.crt
       TLS_KEY: /certs/controller.key
       TLS_CA: /certs/ca.crt

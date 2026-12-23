@@ -77,7 +77,25 @@ scripts/backup.sh restore /mnt/other-machine/objstore-2026-12-22
 - Objects uploaded after the backup was made are missing after a restore. Their chunks are not deleted at once: workers move chunks the database does not know to a quarantine folder and keep them for 7 days.
 - If the controller comes back with an empty disk, the workers notice that it is a different cluster and refuse to join it. Nothing is deleted. Restore the backup and they return by themselves.
 
-While the controller is down, nothing can be read or written. `docs/REPLICATED_CONTROLLER.md` describes how to remove this single point of failure.
+While the only controller is down, nothing can be read or written. The next section removes this single point of failure.
+
+## Three controllers
+
+Run `deploy/controller.yml` on three machines. In each `controller.env`, set the same `INTERNAL_TOKEN`, `AUTH_USERS`, `MASTER_KEY` (`openssl rand -base64 32`) and `JWT_SECRET` (`openssl rand -hex 32`), and:
+
+```bash
+CONTROLLERS=c1=https://192.168.1.10:8800,c2=https://192.168.1.14:8800,c3=https://192.168.1.15:8800
+CONTROLLER_ID=c1        # c2 and c3 on the others
+```
+
+One certificate with all three addresses is enough: `controller=192.168.1.10,192.168.1.14,192.168.1.15`. Give workers and clients all addresses: `CONTROLLER_URL=https://192.168.1.10:8800,https://192.168.1.14:8800,https://192.168.1.15:8800`.
+
+- Two of the three must be alive. Put them on machines that do not fail together.
+- S3 tools know only one address. Put a load balancer or a DNS name in front; any controller passes requests on to the leader.
+- **From one controller to three:** stop it, copy its `/data/meta.db` to the volumes of all three, and use its `master.key` as `MASTER_KEY`. Starting with the copy on only one of them does not work. Restoring a backup is the same.
+- Backups are still needed: a mistake is copied to all three as reliably as everything else.
+
+[REPLICATED_CONTROLLER.md](REPLICATED_CONTROLLER.md) explains how it works. [TWO_MACHINES.md](TWO_MACHINES.md) is a small test with three controllers on two computers.
 
 ## Adding, removing and replacing workers
 

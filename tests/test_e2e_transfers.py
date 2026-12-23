@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from e2e import API, BASE, MB, ROOT, USERS, bearer, compose, httpx, login, meta
+from e2e import API, BASE, FOLLOWER, MB, ROOT, USERS, bearer, compose, httpx, login, meta
 
 pytestmark = pytest.mark.e2e
 
@@ -91,6 +91,7 @@ def test_workers_only_hold_encrypted_bytes(alice, cleanup):
         assert compose("exec", "-T", r["worker_id"], "sha256sum", f"/data/chunks/{c['id']}").split()[0] == c["checksum"]
 
 
+@pytest.mark.skipif(FOLLOWER, reason="only the leader reports on the cluster")
 def test_metrics():
     text = httpx.get(f"{BASE}/metrics").text
     for name in ("objstore_objects ", 'objstore_worker_up{rack="rack1",worker="worker1"} 1.0', "objstore_http_requests_total{"):
@@ -127,6 +128,7 @@ def test_osc_sends_big_files_in_parts_and_resumes_a_download(cleanup):
             f.unlink()
 
 
+@pytest.mark.skipif(FOLLOWER, reason="a follower asks for the body before it knows the leader's answer")
 def test_a_refused_upload_does_not_break_the_next_request_on_the_connection():
     """Regression: with 'Expect: 100-continue' the refused body was never sent, but still waited for."""
     import http.client

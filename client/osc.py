@@ -31,8 +31,10 @@ from typing import Optional
 import httpx
 import typer
 
-CONTROLLER_URL = os.environ.get("CONTROLLER_URL", "http://localhost:8000").rstrip("/")
-API = f"{CONTROLLER_URL}/api/v1"
+# Several controllers are separated by commas. Any of them will do; the next one is tried if one is down.
+CONTROLLER_URL = os.environ.get("CONTROLLER_URL", "http://localhost:8000")
+URLS = [u.strip().rstrip("/") for u in CONTROLLER_URL.split(",") if u.strip()]
+PATIENCE = 30.0 if len(URLS) > 1 else 0.0  # seconds to wait for a new leader
 TOKEN_FILE = os.environ.get("OSC_TOKEN_FILE", "/tmp/osc-token.json")
 STATE_DIR = os.environ.get("OSC_STATE_DIR", os.path.dirname(TOKEN_FILE) or ".")
 VERIFY = ssl.create_default_context(cafile=os.environ["OSC_CA"]) if os.environ.get("OSC_CA") else True
@@ -81,11 +83,52 @@ def auth_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {tok['access_token']}"} if tok else {}
 
 
+def api() -> str:
+    return f"{URLS[0]}/api/v1"
+
+
+def next_controller() -> None:
+    URLS[:] = URLS[1:] + URLS[:1]  # in one step, for the threads that read it
+
+
+def rewind(kwargs: dict) -> None:
+    """Uploaded files must be read from the start when a request is sent again."""
+    for v in kwargs.values():
+        if isinstance(v, dict):
+            for item in v.values():
+                f = item[1] if isinstance(item, tuple) and len(item) > 1 else None
+                if hasattr(f, "seek"):
+                    f.seek(0)
+
+
+def send(method: str, path: str, timeout: float = 60, **kwargs) -> httpx.Response:
+    """One request to whichever controller answers. While a new leader is being elected it is repeated,
+    unless it might have been carried out already and doing it twice would make a difference."""
+    end = time.monotonic() + PATIENCE
+    while True:
+        r = None
+        try:
+            r = httpx.request(method, f"{URLS[0]}{path}", timeout=httpx.Timeout(timeout, connect=min(timeout, 3 if PATIENCE else 60)),
+                              verify=VERIFY, **kwargs)
+            code = r.json().get("error") if r.status_code == 503 else None
+            if code not in ("no_leader", "unconfirmed"):
+                return r
+            harmless = code == "no_leader"
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            error, harmless = e, True
+        except httpx.HTTPError as e:
+            error, harmless = e, False
+        if not (harmless or method in ("GET", "PUT")) or time.monotonic() > end:
+            if r is not None:
+                return r
+            fail(f"controller unreachable at {CONTROLLER_URL}: {error}")
+        next_controller()
+        rewind(kwargs)
+        time.sleep(0.5)
+
+
 def get_token(data: dict, auth: tuple[str, str] | None = None) -> httpx.Response:
-    try:
-        return httpx.post(f"{API}/auth/token", data=data, auth=auth, timeout=30, verify=VERIFY)
-    except httpx.HTTPError as e:
-        fail(f"controller unreachable at {CONTROLLER_URL}: {e}")
+    return send("POST", "/api/v1/auth/token", timeout=30, data=data, auth=auth)
 
 
 def auto_login() -> bool:
@@ -110,17 +153,9 @@ def request(method: str, path: str, **kwargs) -> httpx.Response:
     timeout, headers = kwargs.pop("timeout", 60), kwargs.pop("headers", {})
     ensure_token()
     for attempt in range(2):
-        try:
-            r = httpx.request(method, f"{API}{path}", timeout=timeout, headers={**auth_headers(), **headers}, verify=VERIFY, **kwargs)
-        except httpx.HTTPError as e:
-            fail(f"controller unreachable at {CONTROLLER_URL}: {e}")
+        r = send(method, f"/api/v1{path}", timeout=timeout, headers={**auth_headers(), **headers}, **kwargs)
         if r.status_code == 401 and attempt == 0 and auto_login():
-            for v in kwargs.values():  # rewind uploaded files before resending
-                if isinstance(v, dict):
-                    for item in v.values():
-                        f = item[1] if isinstance(item, tuple) and len(item) > 1 else None
-                        if hasattr(f, "seek"):
-                            f.seek(0)
+            rewind(kwargs)
             continue
         return r
     return r
@@ -285,7 +320,7 @@ def resumable_upload(path: str, content_type: str | None, custom: dict, storage_
                 return
             r = None
             try:
-                r = httpx.put(f"{API}/uploads/{upload_id}/parts/{number}", content=data, timeout=300, verify=VERIFY,
+                r = httpx.put(f"{api()}/uploads/{upload_id}/parts/{number}", content=data, timeout=300, verify=VERIFY,
                               headers={**auth_headers(), "X-Part-SHA256": digest})
                 if r.status_code == 200:
                     break
@@ -297,6 +332,8 @@ def resumable_upload(path: str, content_type: str | None, custom: dict, storage_
             else:
                 if attempt == ATTEMPTS - 1:
                     check(r, 200)
+            if r is None or r.status_code >= 500:
+                next_controller()
             pause(attempt, r)
         with lock:
             done += len(data)
@@ -315,7 +352,12 @@ def resumable_upload(path: str, content_type: str | None, custom: dict, storage_
         sha = whole.result()
     if stop_after:
         fail(f"interrupted after {stop_after} of {count} parts; run the same command again to continue")
-    m = check(request("POST", f"/uploads/{upload_id}/complete", json={"sha256": sha}, timeout=600), 201).json()
+    r = request("POST", f"/uploads/{upload_id}/complete", json={"sha256": sha}, timeout=600)
+    if r.status_code == 503 and r.json().get("error") == "unconfirmed":  # the object has the upload's id
+        r = request("GET", f"/objects/{upload_id}/metadata")
+        if r.status_code == 404:
+            r = request("POST", f"/uploads/{upload_id}/complete", json={"sha256": sha}, timeout=600)
+    m = check(r, 200, 201).json()
     os.remove(memo)
     return m
 
@@ -328,10 +370,10 @@ def fetch_to(tmp: str, object_id: str, size: int, etag: str) -> None:
         headers = {**auth_headers(), **({"Range": f"bytes={have}-", "If-Range": etag} if have else {})}
         r, got, reason = None, 0, ""
         try:
-            with httpx.stream("GET", f"{API}/objects/{object_id}", timeout=60, headers=headers, verify=VERIFY) as r:
+            with httpx.stream("GET", f"{api()}/objects/{object_id}", timeout=60, headers=headers, verify=VERIFY) as r:
                 if r.status_code not in (200, 206):
                     r.read()
-                    if r.status_code != 503 or r.json().get("error") != "slow_down":
+                    if r.status_code != 503 or r.json().get("error") not in ("slow_down", "no_leader", "unconfirmed"):
                         check(r, 200, 206)
                     reason = "the server is busy"
                 else:
@@ -346,6 +388,7 @@ def fetch_to(tmp: str, object_id: str, size: int, etag: str) -> None:
         if attempt >= ATTEMPTS:
             fail(f"download interrupted at byte {have} of {size} ({reason}); run the same command again to continue")
         if reason:
+            next_controller()
             pause(attempt, r)
 
 
@@ -401,12 +444,9 @@ def whoami() -> None:
 @app.command()
 def health() -> None:
     """Check that the controller is up."""
-    try:
-        r = httpx.get(f"{CONTROLLER_URL}/health", timeout=5, verify=VERIFY)
-    except httpx.HTTPError as e:
-        fail(f"controller unreachable at {CONTROLLER_URL}: {e}")
+    r = send("GET", "/health", timeout=5)
     if not emit(r.json()):
-        typer.echo(f"controller OK at {CONTROLLER_URL}: {r.json()}")
+        typer.echo(f"controller OK at {URLS[0]}: {r.json()}")
 
 
 @app.command()
@@ -562,6 +602,10 @@ def status() -> None:
     typer.echo(f"chunks: {c['healthy']} healthy, {c['under_replicated']} under-replicated, "
                f"{c['unavailable']} unavailable, {c['over_replicated']} over-replicated; "
                f"corrupt copies: {s['corrupt_replicas']}")
+    if s.get("controllers"):
+        typer.echo("controllers: " + ", ".join(
+            f"{c['id']} {'leads' if c['role'] == 'leader' else color_state('follows' if c['alive'] else 'DOWN', c['alive'])}"
+            + (f" ({c['changes_behind']} changes behind)" if c["alive"] and c["changes_behind"] else "") for c in s["controllers"]))
     verdict = "MAINTAINED" if rf_ok else "NOT MAINTAINED"
     extra = ""
     if not rf_ok and s.get("repair_starts_in_seconds"):

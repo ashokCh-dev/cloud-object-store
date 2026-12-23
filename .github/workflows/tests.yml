@@ -45,3 +45,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: scripts/cluster_sim.sh
+
+  three-controllers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSE_FILE: docker-compose.yml:docker-compose.ha.yml
+      E2E_URL: http://localhost:8811
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12", cache: pip, cache-dependency-path: "**/requirements*.txt"}
+      - run: pip install -r controller/requirements.txt -r tests/requirements.txt
+      - run: UID=$(id -u) GID=$(id -g) docker compose up -d --build --wait
+        shell: sh
+      - run: python -m pytest -q tests/test_e2e_s3.py tests/test_e2e_transfers.py
+      - run: python scripts/failover_test.py
+      - if: failure()
+        run: docker compose ps -a && docker compose logs --tail 300 controller controller2 controller3 | grep -v raft/message

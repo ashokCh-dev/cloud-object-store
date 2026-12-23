@@ -129,8 +129,10 @@ Most of the care in this system went into deletion. A copy is only destroyed whe
 | Two workers stop at once | Chunks with both copies there give `503` until one returns. Erasure-coded objects stay readable |
 | A copy is damaged | Found by the next read or scrub, replaced within seconds |
 | Every copy is damaged | Reads end early or give `503`; what is left is kept |
-| The controller stops | Nothing can be read or written until it is back. No data is lost |
-| The controller loses its disk | Workers refuse to join the new one. Restore the backup and they return |
+| The only controller stops | Nothing can be read or written until it is back. No data is lost |
+| One of three controllers stops | If it was leading, another takes over in about 5 s |
+| The only controller loses its disk | Workers refuse to join the new one. Restore the backup and they return |
+| One of three loses its disk | It copies the database from the leader |
 
 ## Security
 
@@ -155,7 +157,7 @@ Not supported: versioning, bucket policies and ACLs, lifecycle rules, tagging, a
 
 ## Limits
 
-- **One controller.** It is the single point of failure and the limit on speed. `REPLICATED_CONTROLLER.md` is a design for removing the first; it is not built.
+- **One controller does all the work.** Standby controllers can take over (`REPLICATED_CONTROLLER.md`), but they do not add speed: all data passes through the leader.
 - **Everything has been tested on one computer.** Separate machines were only simulated.
 - **Rack labels are trusted.** The system cannot know that two machines share a power strip.
 - **No rebalancing.** A new worker fills up with new data; old data does not move to it.
@@ -170,12 +172,13 @@ Not supported: versioning, bucket policies and ACLs, lifecycle rules, tagging, a
 | `controller/app/maintenance.py` | Liveness, repair, scrub, tiering |
 | `controller/app/placement.py`, `erasure.py`, `crypto.py`, `chunking.py` | Pure functions, tested on their own |
 | `controller/app/db.py` | Every SQL statement |
+| `controller/app/ha.py`, `raft.py`, `journal.py` | Several controllers: network and takeover, consensus, the log of changes |
 | `controller/app/workers.py` | HTTP calls to workers |
 | `controller/app/api_public.py`, `api_uploads.py`, `api_cluster.py`, `auth.py` | Native API |
 | `controller/app/s3.py`, `s3_auth.py` | S3 API |
 | `controller/app/api_internal.py` | Registration and heartbeats |
 | `controller/app/static/index.html` | Web console, one file without a build step |
-| `worker/app/` | `store.py` files on disk, `main.py` HTTP API, `heartbeat.py` registration |
+| `worker/app/` | `store.py` files on disk, `main.py` HTTP API, `heartbeat.py` registration, `fence.py` refusing replaced leaders |
 | `client/osc.py` | Command-line client |
 
 ## Tests
@@ -183,4 +186,5 @@ Not supported: versioning, bucket policies and ACLs, lifecycle rules, tagging, a
 - **Unit tests** run the real storage and maintenance code against workers in memory: crashes, corruption, races, clock jumps, every pair of lost workers.
 - **End-to-end tests** run against Docker: failures with `docker stop`, damaged files, the S3 API through `boto3`, resumed uploads.
 - `scripts/cluster_sim.sh` uses the multi-machine files with TLS, cuts a network, kills a machine, and destroys and restores the controller.
+- `tests/test_raft.py` runs the consensus code through random disasters in simulated time, and `scripts/failover_test.py` breaks real controllers under load.
 - `scripts/demo.sh` shows everything step by step and checks each step.

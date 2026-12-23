@@ -42,13 +42,29 @@ def _join(cluster_id: str) -> None:
     os.replace(tmp, config.CLUSTER_FILE)
 
 
+_urls = list(config.CONTROLLER_URLS)
+
+
+async def _post(client: httpx.AsyncClient, path: str, body: dict) -> httpx.Response:
+    """Send to the controller that answered last, or else to the next one that does."""
+    for left in reversed(range(len(_urls))):
+        try:
+            r = await client.post(_urls[0] + path, json=body)
+            if r.status_code != 503 or not left:
+                return r
+        except httpx.HTTPError:
+            if not left:
+                raise
+        _urls.append(_urls.pop(0))
+
+
 async def _register(client: httpx.AsyncClient) -> None:
     delay = 0.5
     while True:
         try:
-            r = await client.post(
-                f"{config.CONTROLLER_URL}/internal/workers/register",
-                json={"worker_id": config.WORKER_ID, "url": config.WORKER_URL, "rack": config.RACK, "cluster_id": _cluster_id(),
+            r = await _post(
+                client, "/internal/workers/register",
+                {"worker_id": config.WORKER_ID, "url": config.WORKER_URL, "rack": config.RACK, "cluster_id": _cluster_id(),
                       "capacity": store.capacity(), "disk_free": store.disk_free()},
             )
             if r.status_code == 200:
@@ -66,9 +82,9 @@ async def _register(client: httpx.AsyncClient) -> None:
 async def _heartbeat(client: httpx.AsyncClient) -> bool:
     """Send one heartbeat. Returns False if the controller wants us to register again."""
     try:
-        r = await client.post(
-            f"{config.CONTROLLER_URL}/internal/workers/heartbeat",
-            json={"worker_id": config.WORKER_ID, "chunk_count": store.count(), "disk_free": store.disk_free(),
+        r = await _post(
+            client, "/internal/workers/heartbeat",
+            {"worker_id": config.WORKER_ID, "chunk_count": store.count(), "disk_free": store.disk_free(),
                   "capacity": store.capacity()},
         )
     except httpx.HTTPError as e:
@@ -86,7 +102,7 @@ async def run() -> None:
     headers = {"X-Internal-Token": config.INTERNAL_TOKEN} if config.INTERNAL_TOKEN else None
     verify = ssl.create_default_context(cafile=config.TLS_CA) if config.TLS_CA else True
     next_expiry = 0.0
-    async with httpx.AsyncClient(timeout=5.0, headers=headers, verify=verify, trust_env=False) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(5.0 if len(_urls) == 1 else 2.5, connect=5.0 if len(_urls) == 1 else 1.0), headers=headers, verify=verify, trust_env=False) as client:
         while True:
             await _register(client)
             while True:

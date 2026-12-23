@@ -13,7 +13,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, generate_late
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import config, heartbeat, store
+from . import config, fence, heartbeat, store
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)  # otherwise every heartbeat is logged
@@ -27,6 +27,7 @@ Gauge("objstore_worker_stored_bytes", "Bytes on disk").set_function(store.used_b
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     store.init()
+    fence.init()
     if not config.INTERNAL_TOKEN:
         log.warning("INTERNAL_TOKEN is empty: the chunk API is open to every container on the network")
     # Start registration in the background and return at once, so the server is
@@ -58,6 +59,15 @@ async def validation_error(request: Request, exc: RequestValidationError):
     return JSONResponse(status_code=400, content={"error": "invalid_request", "message": str(exc.errors())})
 
 
+@app.exception_handler(fence.Outdated)
+async def outdated_error(request: Request, exc: fence.Outdated):
+    return _outdated(exc)
+
+
+def _outdated(e: fence.Outdated) -> JSONResponse:
+    return JSONResponse(status_code=412, content={"error": "outdated_controller", "message": str(e)}, headers={"X-Controller-Term": str(fence.term)})
+
+
 @app.middleware("http")
 async def require_internal_token(request: Request, call_next):
     """Only the controller (which knows the shared secret) may use the chunk API.
@@ -66,6 +76,14 @@ async def require_internal_token(request: Request, call_next):
     if (config.INTERNAL_TOKEN and request.url.path.startswith("/internal/")
             and not hmac.compare_digest(request.headers.get("x-internal-token", ""), config.INTERNAL_TOKEN)):
         return JSONResponse(status_code=401, content={"error": "unauthorized", "message": "missing or wrong X-Internal-Token"})
+    if request.url.path.startswith("/internal/"):
+        try:
+            request.state.term = int(request.headers.get("x-controller-term") or 0)
+            await fence.admit(request.state.term)
+        except ValueError:
+            return JSONResponse(status_code=400, content={"error": "invalid_request", "message": "X-Controller-Term must be a number"})
+        except fence.Outdated as e:
+            return _outdated(e)
     response = await call_next(request)
     if request.url.path.startswith("/internal/"):
         OPS.labels(request.method.lower(), response.status_code).inc()
@@ -103,7 +121,8 @@ async def put_chunk(chunk_id: str, request: Request, x_chunk_checksum: str | Non
         raise _error(400, "missing_checksum", "X-Chunk-Checksum header is required")
     data = await request.body()
     try:
-        checksum = await run_in_threadpool(store.write, chunk_id, data, x_chunk_checksum)
+        async with fence.change(request.state.term):
+            checksum = await run_in_threadpool(store.write, chunk_id, data, x_chunk_checksum)
     except store.ChecksumMismatch as e:
         raise _error(400, "checksum_mismatch", str(e))
     except store.StoreFull as e:
@@ -131,26 +150,32 @@ async def get_chunk(chunk_id: str):
 
 
 @app.delete("/internal/chunks/{chunk_id}", status_code=204)
-async def delete_chunk(chunk_id: str):
+async def delete_chunk(chunk_id: str, request: Request):
     _check_id(chunk_id)
-    if not await run_in_threadpool(store.delete, chunk_id):
+    async with fence.change(request.state.term):
+        done = await run_in_threadpool(store.delete, chunk_id)
+    if not done:
         raise _error(404, "chunk_not_found", f"chunk {chunk_id} is not stored on {config.WORKER_ID}")
     return Response(status_code=204)
 
 
 @app.post("/internal/chunks/{chunk_id}/quarantine", status_code=204)
-async def quarantine_chunk(chunk_id: str):
+async def quarantine_chunk(chunk_id: str, request: Request):
     _check_id(chunk_id)
-    if not await run_in_threadpool(store.quarantine, chunk_id):
+    async with fence.change(request.state.term):
+        done = await run_in_threadpool(store.quarantine, chunk_id)
+    if not done:
         raise _error(404, "chunk_not_found", f"chunk {chunk_id} is not stored on {config.WORKER_ID}")
     log.warning("chunk %s is unknown to the controller; moved to quarantine", chunk_id)
     return Response(status_code=204)
 
 
 @app.post("/internal/chunks/{chunk_id}/restore", status_code=204)
-async def restore_chunk(chunk_id: str):
+async def restore_chunk(chunk_id: str, request: Request):
     _check_id(chunk_id)
-    if not await run_in_threadpool(store.restore, chunk_id):
+    async with fence.change(request.state.term):
+        done = await run_in_threadpool(store.restore, chunk_id)
+    if not done:
         raise _error(404, "chunk_not_found", f"chunk {chunk_id} is not in quarantine on {config.WORKER_ID}")
     log.info("chunk %s restored from quarantine", chunk_id)
     return Response(status_code=204)

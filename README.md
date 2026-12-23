@@ -1,6 +1,6 @@
 # Object Store
 
-[![tests](https://github.com/ashokCh-dev/cloud-object-store/actions/workflows/tests.yml/badge.svg?branch=v2)](https://github.com/ashokCh-dev/cloud-object-store/actions/workflows/tests.yml)
+[![tests](https://github.com/ashokCh-dev/cloud-object-store/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/ashokCh-dev/cloud-object-store/actions/workflows/tests.yml)
 
 A distributed object store, like a small S3. Files are split into 1 MB chunks, encrypted, and spread over several workers with enough redundancy to survive failures. The system notices dead workers and damaged data by itself and repairs both while it keeps serving.
 
@@ -172,4 +172,4 @@ scripts/cluster_sim.sh                       # separate machines, simulated
 - [docs/TWO_MACHINES.md](docs/TWO_MACHINES.md): a test on two computers, step by step
 - [docs/REPLICATED_CONTROLLER.md](docs/REPLICATED_CONTROLLER.md): three controllers instead of one: options, design, tests, limits
 
-The first version of this project was made for a Cloud Computing course. It is on the `main` branch.
+The first version of this project was made for a Cloud Computing course. It is on the `submission` branch.
